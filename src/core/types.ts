@@ -38,6 +38,14 @@ export interface MirrorConfig {
   filename_template?: string;
 }
 
+export interface RouterConfig {
+  poll_interval_ms: number;
+  backoff_seconds: number[];
+  max_attempts: number;
+  as_user: boolean;
+  spawn_model: string;
+}
+
 export interface AppConfig {
   default_delivery_mode: EffectiveDeliveryMode;
   max_hops: number;
@@ -45,6 +53,7 @@ export interface AppConfig {
   inline_batch_limit_bytes: number;
   projects: Record<string, ProjectConfig>;
   mirror: MirrorConfig;
+  router: RouterConfig;
 }
 
 export interface BlockedPatternRule {

@@ -31,6 +31,7 @@ const entrypoints = [
   { in: join(rootDir, "src/mcp/server.ts"), out: join(distDir, "mcp-server.mjs") },
   { in: join(rootDir, "src/hooks/session-start.ts"), out: join(distDir, "hook-session-start.mjs") },
   { in: join(rootDir, "src/hooks/pre-invocation.ts"), out: join(distDir, "hook-pre-invocation.mjs") },
+  { in: join(rootDir, "src/router/daemon.ts"), out: join(distDir, "router.mjs") },
   { in: join(rootDir, "src/cli/index.ts"), out: join(distDir, "cli.mjs") },
 ];
 
@@ -79,7 +80,7 @@ if (existsSync(pluginSrcDir)) {
   rmSync(pluginDistDir, { recursive: true, force: true });
   cpSync(pluginSrcDir, pluginDistDir, { recursive: true, force: true });
   mkdirSync(pluginBinDir, { recursive: true });
-  for (const binFile of ["mcp-server.mjs", "hook-session-start.mjs", "hook-pre-invocation.mjs", "cli.mjs"]) {
+  for (const binFile of ["mcp-server.mjs", "hook-session-start.mjs", "hook-pre-invocation.mjs", "router.mjs", "cli.mjs"]) {
     const src = join(distDir, binFile);
     if (existsSync(src)) {
       const dest = join(pluginBinDir, binFile);

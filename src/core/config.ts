@@ -19,6 +19,13 @@ export const DEFAULT_CONFIG: AppConfig = {
     default_channel: "general",
     filename_template: "YYYY-MM-DD-<NN>-<from>-to-<to>-<slug>.md",
   },
+  router: {
+    poll_interval_ms: 2000,
+    backoff_seconds: [5, 15, 30],
+    max_attempts: 20,
+    as_user: false,
+    spawn_model: "flash",
+  },
 };
 
 export function loadConfig(configPath: string): AppConfig {
@@ -76,6 +83,30 @@ export function loadConfig(configPath: string): AppConfig {
       channel_map: parsed.mirror?.channel_map ?? {},
       filename_template:
         parsed.mirror?.filename_template ?? DEFAULT_CONFIG.mirror.filename_template,
+    },
+    router: {
+      poll_interval_ms:
+        typeof parsed.router?.poll_interval_ms === "number" &&
+        parsed.router.poll_interval_ms >= 200
+          ? parsed.router.poll_interval_ms
+          : DEFAULT_CONFIG.router.poll_interval_ms,
+      backoff_seconds:
+        Array.isArray(parsed.router?.backoff_seconds) &&
+        parsed.router.backoff_seconds.length > 0 &&
+        parsed.router.backoff_seconds.every((n) => typeof n === "number" && n > 0)
+          ? parsed.router.backoff_seconds
+          : [...DEFAULT_CONFIG.router.backoff_seconds],
+      max_attempts:
+        typeof parsed.router?.max_attempts === "number" &&
+        Number.isInteger(parsed.router.max_attempts) &&
+        parsed.router.max_attempts > 0
+          ? parsed.router.max_attempts
+          : DEFAULT_CONFIG.router.max_attempts,
+      as_user: Boolean(parsed.router?.as_user),
+      spawn_model:
+        typeof parsed.router?.spawn_model === "string" && parsed.router.spawn_model.trim()
+          ? parsed.router.spawn_model.trim()
+          : DEFAULT_CONFIG.router.spawn_model,
     },
   };
 }

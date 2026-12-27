@@ -13,7 +13,7 @@ Coordinating work across multiple independent repositories (each with its own An
 1. **Shared Local MCP Message Bus** (Node 26 built-in `node:sqlite` WAL + optional append-only Markdown audit mirror)
 2. **Lifecycle Hooks (`SessionStart` / `PreInvocation`)** for automatic session registration and zero-friction passive inbox injection
 3. **Owner CLI (`agy-messenger`)** for inspecting held messages and releasing `NEEDS-OWNER` / `MAX_HOPS` gates
-4. **Phase 2 (Planned): Background Sidecar Push Router** (`agentapi` + `ConversationService`) for opt-in active wake-up of idle target sessions
+4. **Phase 2: Background Sidecar Push Router** (`agy-messenger-router` using `agentapi send-message` + `ConversationService`) for opt-in active wake-up of idle target sessions with backoff and governance guardrails
 5. **Phase 3 (Planned): MCP App UI** (`global` sidebar / `aux_pane`) for a unified cross-project inbox and one-click approval control plane
 
 ## Repository Layout
@@ -27,7 +27,8 @@ agy-inter-project-messenger/
 │   ├── core/                        # SQLite WAL bus, config, fail-closed policy engine, mirror, audit
 │   ├── mcp/                         # Stdio MCP server (7 model tools; no model-visible approve tool)
 │   ├── hooks/                       # Fast bundled SessionStart & PreInvocation lifecycle hooks
-│   └── cli/                         # Human owner CLI (init, status, inbox, read, approve, install)
+│   ├── router/                      # Phase 2 active push sidecar router (agentapi + ConversationService)
+│   └── cli/                         # Human owner CLI (init, status, inbox, read, approve, install, install-sidecar)
 ├── plugin/                          # Global Antigravity plugin manifests, rules & skill
 │   ├── plugin.json
 │   ├── mcp_config.json
@@ -51,8 +52,11 @@ pnpm test
 # 2. Initialize ~/.config/agy-messenger/ (config.json, policy.json, bus.sqlite)
 node dist/cli.mjs init
 
-# 3. Install (symlink) the built plugin into ~/.gemini/config/plugins/agy-messenger/
+# 3. Install the built plugin into ~/.gemini/config/plugins/agy-messenger/
 pnpm run install:plugin
+
+# 4. (Phase 2 — Optional) Install the active push sidecar into ~/.gemini/config/sidecars/agy-messenger-router/
+pnpm run install:sidecar
 ```
 
 Edit `~/.config/agy-messenger/config.json` to map your local repository paths to short project aliases (and optionally enable append-only Markdown mirroring), and `~/.config/agy-messenger/policy.json` to add any machine-local content-policy rules.

@@ -13,7 +13,8 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "pnpm run build && node --test --test-concurrency=1 dist/tests/*.test.mjs",
-    "install:plugin": "pnpm run build && node dist/cli.mjs install"
+    "install:plugin": "pnpm run build && node dist/cli.mjs install",
+    "install:sidecar": "pnpm run build && node dist/cli.mjs install-sidecar"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

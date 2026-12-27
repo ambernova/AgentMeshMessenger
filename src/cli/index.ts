@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -12,6 +13,8 @@ import { dirname, join, resolve } from "node:path";
 import { BusError, MessageBus } from "../core/bus.js";
 import { DEFAULT_CONFIG } from "../core/config.js";
 import { ensureMessengerDirs, expandTilde, getMessengerPaths } from "../core/paths.js";
+import { LiveAntigravityClient } from "../router/client.js";
+import { PushRouterEngine } from "../router/engine.js";
 
 interface ParsedArgs {
   command: string;
@@ -73,6 +76,8 @@ Commands:
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
   install [--target <dir>] [--symlink] Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger (copies by default so UI logo assets resolve cleanly)
+  install-sidecar [--target <dir>]     Install Phase 2 active push router sidecar into ~/.gemini/config/sidecars/agy-messenger-router
+  push-once                           Run a single push-router tick against pending push deliveries
 
 Global Options:
   --data-dir <path>                   Override canonical data directory (or set AGY_MESSENGER_HOME)
@@ -190,7 +195,70 @@ function runInstall(flags: Record<string, string | boolean>, asJson: boolean): v
   }
 }
 
-function main(): void {
+function runInstallSidecar(
+  flags: Record<string, string | boolean>,
+  dataDir: string | undefined,
+  asJson: boolean,
+): void {
+  const scriptDir = dirname(resolve(process.argv[1] ?? "."));
+  const routerCandidates = [
+    join(scriptDir, "router.mjs"),
+    resolve(scriptDir, "..", "dist", "router.mjs"),
+    join(scriptDir, "plugin", "bin", "router.mjs"),
+  ];
+  const routerSrc = routerCandidates.find((p) => existsSync(p));
+  if (!routerSrc) {
+    throw new BusError(
+      "ROUTER_BUILD_MISSING",
+      "Built router.mjs not found. Run `pnpm run build` first.",
+    );
+  }
+
+  const targetFlag = getStringFlag(flags, "target");
+  const sidecarDir = targetFlag
+    ? resolve(expandTilde(targetFlag))
+    : join(homedir(), ".gemini", "config", "sidecars", "agy-messenger-router");
+  mkdirSync(sidecarDir, { recursive: true });
+
+  const routerDest = join(sidecarDir, "router.mjs");
+  cpSync(routerSrc, routerDest, { force: true });
+  chmodSync(routerDest, 0o755);
+
+  const paths = getMessengerPaths(dataDir);
+  const sidecarManifest = {
+    command: "node",
+    args: [routerDest],
+    restart_policy: "always",
+    display_name: "Inter-Project Messenger Push Router",
+    description:
+      "Watches ~/.config/agy-messenger/bus.sqlite and wakes idle target project sessions via agentapi send-message while enforcing NEEDS-OWNER and max_hops guardrails.",
+    sandbox: {
+      read_write_paths: [paths.homeDir],
+    },
+    agent_permissions: {
+      allows_user_interactions: false,
+    },
+  };
+
+  const manifestPath = join(sidecarDir, "sidecar.json");
+  writeFileSync(manifestPath, `${JSON.stringify(sidecarManifest, null, 2)}\n`, "utf8");
+
+  if (asJson) {
+    console.log(
+      JSON.stringify({ sidecarDir, manifestPath, routerDest, dataDir: paths.homeDir }, null, 2),
+    );
+  } else {
+    console.log("Installed agy-messenger-router sidecar:");
+    console.log(`  Sidecar:  ${sidecarDir}`);
+    console.log(`  Manifest: ${manifestPath}`);
+    console.log(`  Data dir: ${paths.homeDir}`);
+    console.log(
+      "  Note:     New sidecars start DISABLED; enable 'Inter-Project Messenger Push Router' in Antigravity Automations/Sidecars.",
+    );
+  }
+}
+
+async function main(): Promise<void> {
   const { command, positionals, flags } = parseArgs(process.argv.slice(2));
   const dataDir = getStringFlag(flags, "data-dir");
   const asJson = Boolean(flags.json);
@@ -208,6 +276,21 @@ function main(): void {
 
     if (command === "install") {
       runInstall(flags, asJson);
+      return;
+    }
+
+    if (command === "install-sidecar") {
+      runInstallSidecar(flags, dataDir, asJson);
+      return;
+    }
+
+    if (command === "push-once") {
+      const engine = new PushRouterEngine({
+        homeDir: dataDir,
+        client: new LiveAntigravityClient(),
+      });
+      const outcome = await engine.tickOnce();
+      console.log(JSON.stringify(outcome, null, 2));
       return;
     }
 
@@ -377,4 +460,4 @@ function main(): void {
   }
 }
 
-main();
+void main();

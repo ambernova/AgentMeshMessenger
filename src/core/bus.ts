@@ -1120,4 +1120,166 @@ export class MessageBus {
 
     return { exported_count: files.length, files };
   }
+
+  // ---------------------------------------------------------------------------
+  // Phase 2: Active Push Router Queue Operations
+  // ---------------------------------------------------------------------------
+
+  listPushEligibleDeliveries(nowIso = new Date().toISOString()): MessageWithDelivery[] {
+    const rows = this.db
+      .prepare(
+        `${JOINED_SELECT}
+         WHERE d.effective_mode = 'push'
+           AND d.state = 'pending'
+           AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
+         ORDER BY m.seq ASC`,
+      )
+      .all(nowIso) as unknown as JoinedMessageRow[];
+    return rows.map(mapJoinedRow);
+  }
+
+  getThread(threadId: string): ThreadRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM threads WHERE thread_id = ?")
+      .get(threadId) as unknown as ThreadRecord | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Ordered candidate sessions for single-target active push:
+   * 1. Explicit target_conversation_id (if routable and not sender)
+   * 2. Matching to_role (when specified), ordered by last_seen_at DESC
+   * 3. Matching subscribed topic, ordered by last_seen_at DESC
+   * 4. Most-recently-seen accept_incoming=true session in to_project (excluding sender)
+   */
+  getPushCandidateSessions(item: MessageWithDelivery): SessionRecord[] {
+    const sessions = this.listSessions(item.delivery.to_project).filter(
+      (s) => s.accept_incoming && s.conversation_id !== item.message.from_conversation_id,
+    );
+
+    if (item.delivery.target_conversation_id) {
+      const explicit = sessions.find(
+        (s) => s.conversation_id === item.delivery.target_conversation_id,
+      );
+      return explicit ? [explicit] : [];
+    }
+
+    if (item.delivery.to_role) {
+      return sessions.filter((s) => s.role === item.delivery.to_role);
+    }
+
+    const topicMatches = sessions.filter((s) =>
+      s.topics.includes(item.message.topic),
+    );
+    const nonTopicMatches = sessions.filter(
+      (s) => !s.topics.includes(item.message.topic),
+    );
+    return [...topicMatches, ...nonTopicMatches];
+  }
+
+  transitionDeliveryToHeld(messageId: string, holdReason: string): void {
+    const now = new Date().toISOString();
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'held_owner', hold_reason = ?, next_attempt_at = NULL, updated_at = ?
+           WHERE message_id = ? AND state = 'pending'`,
+        )
+        .run(holdReason, now, messageId);
+    });
+    this.audit.log("push_held_owner", {
+      message_id: messageId,
+      hold_reason: holdReason,
+    });
+  }
+
+  /**
+   * Idempotently marks a pending delivery as dispatched to a concrete conversation
+   * and records an injection_receipt so PreInvocation does not double-inject on wake.
+   * Returns false if the delivery was already dispatched/acked/held.
+   */
+  markDeliveryDispatched(
+    messageId: string,
+    targetConversationId: string,
+    expectedIdempotencyKey: string,
+  ): boolean {
+    const now = new Date().toISOString();
+    return withImmediateTransaction(this.db, () => {
+      const current = this.db
+        .prepare("SELECT state, idempotency_key FROM deliveries WHERE message_id = ?")
+        .get(messageId) as { state: DeliveryState; idempotency_key: string } | undefined;
+      if (
+        !current ||
+        current.state !== "pending" ||
+        current.idempotency_key !== expectedIdempotencyKey
+      ) {
+        return false;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'dispatched',
+               target_conversation_id = ?,
+               attempts = attempts + 1,
+               next_attempt_at = NULL,
+               dispatched_at = ?,
+               last_error = NULL,
+               updated_at = ?
+           WHERE message_id = ? AND state = 'pending'`,
+        )
+        .run(targetConversationId, now, now, messageId);
+
+      // Record injection receipt so the woken session's PreInvocation does not re-inject
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
+           VALUES (?, ?, 'message', ?)`,
+        )
+        .run(messageId, targetConversationId, now);
+
+      return true;
+    });
+  }
+
+  scheduleDeliveryRetry(
+    messageId: string,
+    delaySeconds: number,
+    reason: string,
+    maxAttempts: number,
+    countAttempt = true,
+  ): { state: DeliveryState; attempts: number; next_attempt_at: string | null } {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    return withImmediateTransaction(this.db, () => {
+      const current = this.db
+        .prepare("SELECT state, attempts FROM deliveries WHERE message_id = ?")
+        .get(messageId) as { state: DeliveryState; attempts: number } | undefined;
+      if (!current || current.state !== "pending") {
+        return {
+          state: current?.state ?? "failed",
+          attempts: current?.attempts ?? 0,
+          next_attempt_at: null,
+        };
+      }
+
+      const nextAttempts = countAttempt ? current.attempts + 1 : current.attempts;
+      const exhausted = countAttempt && nextAttempts >= maxAttempts;
+      const nextState: DeliveryState = exhausted ? "failed" : "pending";
+      const nextAttemptAt = exhausted
+        ? null
+        : new Date(nowMs + delaySeconds * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
+           WHERE message_id = ? AND state = 'pending'`,
+        )
+        .run(nextState, nextAttempts, nextAttemptAt, reason, now, messageId);
+
+      return { state: nextState, attempts: nextAttempts, next_attempt_at: nextAttemptAt };
+    });
+  }
 }
