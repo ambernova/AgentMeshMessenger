@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const rootDir = resolve(import.meta.dirname, "..");
@@ -74,6 +74,31 @@ if (existsSync(testsSrcDir)) {
   }
 }
 
+// Build single-file MCP App HTML bundle (dist/inbox.html)
+const uiEntry = join(rootDir, "src/ui/app.ts");
+const uiCssPath = join(rootDir, "src/ui/styles.css");
+const uiTemplatePath = join(rootDir, "src/ui/template.html");
+if (existsSync(uiEntry) && existsSync(uiCssPath) && existsSync(uiTemplatePath)) {
+  const uiBuild = await build({
+    bundle: true,
+    platform: "browser",
+    target: "es2022",
+    format: "esm",
+    minify: true,
+    write: false,
+    entryPoints: [uiEntry],
+  });
+  const jsCode = uiBuild.outputFiles[0]?.text ?? "";
+  const cssCode = readFileSync(uiCssPath, "utf8");
+  const template = readFileSync(uiTemplatePath, "utf8");
+  // Prevent accidental </script> termination in inline bundle
+  const safeJs = jsCode.replace(/<\/script>/gi, "<\\/script>");
+  const html = template
+    .replace("/*__INLINE_CSS__*/", () => cssCode)
+    .replace("/*__INLINE_JS__*/", () => safeJs);
+  writeFileSync(join(distDir, "inbox.html"), html, "utf8");
+}
+
 // Assemble self-contained plugin bundle under dist/plugin/
 const pluginSrcDir = join(rootDir, "plugin");
 if (existsSync(pluginSrcDir)) {
@@ -87,6 +112,10 @@ if (existsSync(pluginSrcDir)) {
       cpSync(src, dest, { force: true });
       chmodSync(dest, 0o755);
     }
+  }
+  const inboxHtmlSrc = join(distDir, "inbox.html");
+  if (existsSync(inboxHtmlSrc)) {
+    cpSync(inboxHtmlSrc, join(pluginBinDir, "inbox.html"), { force: true });
   }
   // Also expose executable `agy-messenger` command in plugin bin/ (auto-added to PATH)
   const cliSrc = join(distDir, "cli.mjs");

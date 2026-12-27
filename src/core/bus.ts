@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { AuditLogger } from "./audit.js";
 import {
@@ -12,9 +13,11 @@ import { ensureMessengerDirs, getMessengerPaths, type MessengerPaths } from "./p
 import { evaluatePolicy, loadPolicy } from "./policy.js";
 import type {
   AppConfig,
+  AuditEvent,
   DeliveryMode,
   DeliveryRecord,
   DeliveryState,
+  EffectiveDeliveryMode,
   MessageRecord,
   MessageStatus,
   MessageWithDelivery,
@@ -160,6 +163,38 @@ export interface ExportMarkdownInput {
 export interface ExportMarkdownResult {
   exported_count: number;
   files: Array<{ message_id: string; file_path: string }>;
+}
+
+export interface ThreadSummary {
+  thread_id: string;
+  topic: string;
+  created_by_project: string;
+  hop_count: number;
+  max_hops: number;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+  unread_count: number;
+  held_count: number;
+  latest_message_id: string;
+  latest_from: string;
+  latest_to: string;
+  latest_status: MessageStatus;
+  latest_delivery_state: DeliveryState;
+  latest_preview: string;
+  participants: string[];
+}
+
+export interface OwnerComposeInput {
+  to_project: string;
+  topic: string;
+  body: string;
+  status?: MessageStatus;
+  thread_id?: string;
+  ref_id?: string;
+  to_conversation_id?: string;
+  to_role?: string;
+  delivery_mode?: DeliveryMode;
 }
 
 interface SessionRow {
@@ -1281,5 +1316,357 @@ export class MessageBus {
 
       return { state: nextState, attempts: nextAttempts, next_attempt_at: nextAttemptAt };
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: Owner UI Control Plane Operations (App-Only / CLI Only)
+  // ---------------------------------------------------------------------------
+
+  listThreadSummaries(limit = 100): ThreadSummary[] {
+    const safeLimit = Math.min(Math.max(limit, 1), 300);
+    const threads = this.db
+      .prepare("SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?")
+      .all(safeLimit) as unknown as ThreadRecord[];
+
+    const summaries: ThreadSummary[] = [];
+    for (const thread of threads) {
+      const rows = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.thread_id = ? ORDER BY m.seq ASC`)
+        .all(thread.thread_id) as unknown as JoinedMessageRow[];
+      if (rows.length === 0) continue;
+
+      const latest = rows[rows.length - 1]!;
+      const participants = new Set<string>();
+      let unreadCount = 0;
+      let heldCount = 0;
+
+      for (const r of rows) {
+        participants.add(r.m_from_project);
+        participants.add(r.m_to_project);
+        if (r.d_state === "held_owner") {
+          heldCount++;
+        } else if (r.d_state !== "acked") {
+          unreadCount++;
+        }
+      }
+
+      const preview = latest.m_body.trim().replace(/\s+/g, " ").slice(0, 140);
+      summaries.push({
+        thread_id: thread.thread_id,
+        topic: thread.topic,
+        created_by_project: thread.created_by_project,
+        hop_count: thread.hop_count,
+        max_hops: thread.max_hops,
+        created_at: thread.created_at,
+        updated_at: thread.updated_at,
+        message_count: rows.length,
+        unread_count: unreadCount,
+        held_count: heldCount,
+        latest_message_id: latest.m_id,
+        latest_from: latest.m_from_project,
+        latest_to: latest.m_to_project,
+        latest_status: latest.m_status,
+        latest_delivery_state: latest.d_state,
+        latest_preview: preview + (latest.m_body.trim().length > 140 ? "..." : ""),
+        participants: Array.from(participants),
+      });
+    }
+
+    return summaries;
+  }
+
+  dismissHeldMessage(
+    msgId: string,
+    dismissedBy = "owner-ui",
+    reason = "Dismissed by owner",
+  ): MessageWithDelivery {
+    const now = new Date().toISOString();
+    const result = withImmediateTransaction(this.db, () => {
+      const joined = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow | undefined;
+      if (!joined) {
+        throw new BusError("MESSAGE_NOT_FOUND", `Message '${msgId}' not found.`);
+      }
+      if (joined.d_state !== "held_owner") {
+        throw new BusError(
+          "NOT_HELD",
+          `Message '${msgId}' is in state '${joined.d_state}', not 'held_owner'.`,
+        );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'acked',
+               hold_reason = 'DISMISSED_BY_OWNER',
+               acked_at = ?,
+               acked_by_conversation_id = ?,
+               ack_note = ?,
+               updated_at = ?
+           WHERE message_id = ?`,
+        )
+        .run(now, dismissedBy, reason, now, msgId);
+
+      const updated = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow;
+      return mapJoinedRow(updated);
+    });
+
+    this.audit.log("owner_gate_dismissed", {
+      message_id: msgId,
+      thread_id: result.message.thread_id,
+      dismissed_by: dismissedBy,
+    });
+    return result;
+  }
+
+  sendOwnerMessage(input: OwnerComposeInput): SendMessageResult {
+    const config = this.getConfig();
+    const fromProject = "owner";
+    const fromConversationId = "owner-ui";
+    const toProject = input.to_project.trim();
+    const topic = input.topic.trim();
+    const body = input.body;
+    const status: MessageStatus = input.status ?? "OPEN";
+    const requestedMode: DeliveryMode = input.delivery_mode ?? "auto";
+
+    if (!toProject) {
+      throw new BusError("INVALID_INPUT", "to_project is required.");
+    }
+    if (!topic) {
+      throw new BusError("INVALID_INPUT", "topic is required.");
+    }
+    if (!body || body.trim().length === 0) {
+      throw new BusError("INVALID_INPUT", "body must not be empty.");
+    }
+
+    // Policy still applies even to owner-composed messages
+    const loadedPolicy = loadPolicy(this.paths.policyPath);
+    const policyResult = evaluatePolicy(
+      { from_project: fromProject, to_project: toProject, topic, body },
+      loadedPolicy,
+    );
+    if (!policyResult.allowed) {
+      this.audit.log("policy_rejected", {
+        from_project: fromProject,
+        to_project: toProject,
+        from_conversation_id: fromConversationId,
+        violations: policyResult.violations.map((v: PolicyViolation) => ({
+          rule_id: v.rule_id,
+          category: v.category,
+        })),
+      });
+      throw new BusError(
+        "POLICY_VIOLATION",
+        `Message blocked by content policy: ${policyResult.violations
+          .map((v) => `[${v.category}/${v.rule_id}] ${v.reason}`)
+          .join("; ")}`,
+        { violations: policyResult.violations },
+      );
+    }
+
+    const effectiveMode = resolveEffectiveDeliveryMode(
+      requestedMode,
+      toProject,
+      config,
+    );
+    const now = new Date().toISOString();
+
+    const persisted = withImmediateTransaction(this.db, () => {
+      let threadId = input.thread_id?.trim() || "";
+      const refId = input.ref_id?.trim() || null;
+
+      if (refId) {
+        const parentMsg = this.db
+          .prepare("SELECT id, thread_id FROM messages WHERE id = ?")
+          .get(refId) as { id: string; thread_id: string } | undefined;
+        if (!parentMsg) {
+          throw new BusError("REF_NOT_FOUND", `Referenced message '${refId}' does not exist.`);
+        }
+        if (threadId && threadId !== parentMsg.thread_id) {
+          throw new BusError(
+            "THREAD_MISMATCH",
+            `ref_id '${refId}' belongs to thread '${parentMsg.thread_id}', not '${threadId}'.`,
+          );
+        }
+        threadId = parentMsg.thread_id;
+      }
+
+      const maxHops = config.max_hops;
+      if (threadId) {
+        const existingThread = this.db
+          .prepare("SELECT * FROM threads WHERE thread_id = ?")
+          .get(threadId) as unknown as ThreadRecord | undefined;
+        if (existingThread) {
+          // Human owner intervention resets thread hop_count to 0
+          this.db
+            .prepare("UPDATE threads SET hop_count = 0, updated_at = ? WHERE thread_id = ?")
+            .run(now, threadId);
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO threads (thread_id, topic, created_by_project, hop_count, max_hops, created_at, updated_at)
+               VALUES (?, ?, ?, 0, ?, ?, ?)`,
+            )
+            .run(threadId, topic, fromProject, maxHops, now, now);
+        }
+      } else {
+        threadId = `THR-${randomUUID().slice(0, 8)}`;
+        this.db
+          .prepare(
+            `INSERT INTO threads (thread_id, topic, created_by_project, hop_count, max_hops, created_at, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?, ?)`,
+          )
+          .run(threadId, topic, fromProject, maxHops, now, now);
+      }
+
+      const nextSeqRow = this.db
+        .prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages")
+        .get() as { next_seq: number };
+      const seq = nextSeqRow.next_seq;
+      const msgId = `MSG-${String(seq).padStart(4, "0")}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO messages (
+            seq, id, thread_id, ref_id, from_project, from_conversation_id,
+            to_project, to_conversation_id, to_role, topic, status, body, hop_count, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        )
+        .run(
+          seq,
+          msgId,
+          threadId,
+          refId,
+          fromProject,
+          fromConversationId,
+          toProject,
+          input.to_conversation_id ?? null,
+          input.to_role ?? null,
+          topic,
+          status,
+          body,
+          now,
+        );
+
+      const deliveryState: DeliveryState = status === "NEEDS-OWNER" ? "held_owner" : "pending";
+      const holdReason = status === "NEEDS-OWNER" ? "NEEDS_OWNER_STATUS" : null;
+      const deliveryId = `DLV-${randomUUID().slice(0, 8)}`;
+      const idempotencyKey = `${msgId}:${toProject}:${input.to_conversation_id ?? "*"}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO deliveries (
+            id, message_id, to_project, target_conversation_id, to_role,
+            requested_mode, effective_mode, state, hold_reason, idempotency_key,
+            attempts, next_attempt_at, dispatched_at, acked_at, acked_by_conversation_id,
+            ack_note, approved_at, approved_by, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+        )
+        .run(
+          deliveryId,
+          msgId,
+          toProject,
+          input.to_conversation_id ?? null,
+          input.to_role ?? null,
+          requestedMode,
+          effectiveMode,
+          deliveryState,
+          holdReason,
+          idempotencyKey,
+          now,
+          now,
+        );
+
+      const joined = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow;
+      return mapJoinedRow(joined);
+    });
+
+    let mirrorPath: string | null = null;
+    if (config.mirror.enabled && config.mirror.root_dir) {
+      mirrorPath = writeAppendOnlyMarkdown(persisted.message, config);
+      this.db
+        .prepare(
+          "INSERT INTO mirror_records (message_id, file_path, mirrored_at) VALUES (?, ?, ?)",
+        )
+        .run(persisted.message.id, mirrorPath, new Date().toISOString());
+    }
+
+    this.audit.log("owner_message_sent", {
+      message_id: persisted.message.id,
+      thread_id: persisted.message.thread_id,
+      to_project: toProject,
+      status,
+      effective_mode: effectiveMode,
+      delivery_state: persisted.delivery.state,
+    });
+
+    return {
+      message: persisted.message,
+      delivery: persisted.delivery,
+      mirror_path: mirrorPath,
+    };
+  }
+
+  readRecentAuditEvents(limit = 50): AuditEvent[] {
+    if (!existsSync(this.paths.auditLogPath)) {
+      return [];
+    }
+    try {
+      const raw = readFileSync(this.paths.auditLogPath, "utf8");
+      const lines = raw
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+      const slice = lines.slice(-Math.min(Math.max(limit, 1), 200)).reverse();
+      const events: AuditEvent[] = [];
+      for (const line of slice) {
+        try {
+          events.push(JSON.parse(line) as AuditEvent);
+        } catch {
+          // Skip malformed lines
+        }
+      }
+      return events;
+    } catch {
+      return [];
+    }
+  }
+
+  setProjectDeliveryMode(
+    projectAlias: string,
+    mode: EffectiveDeliveryMode,
+  ): AppConfig {
+    const alias = projectAlias.trim();
+    if (!alias) {
+      throw new BusError("INVALID_INPUT", "project_alias is required.");
+    }
+    const cfg = this.getConfig();
+    if (!cfg.projects[alias]) {
+      cfg.projects[alias] = {
+        paths: [],
+        delivery_mode: mode,
+        allow_push: mode === "push",
+        allow_spawn_conversation: false,
+      };
+    } else {
+      cfg.projects[alias]!.delivery_mode = mode;
+      if (mode === "push") {
+        cfg.projects[alias]!.allow_push = true;
+      }
+    }
+    writeFileSync(this.paths.configPath, `${JSON.stringify(cfg, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    this.audit.log("project_delivery_mode_updated", {
+      project_alias: alias,
+      delivery_mode: mode,
+    });
+    return cfg;
   }
 }

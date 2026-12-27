@@ -1,0 +1,1018 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { z } from "zod";
+
+interface ThreadSummary {
+  thread_id: string;
+  topic: string;
+  created_by_project: string;
+  hop_count: number;
+  max_hops: number;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+  unread_count: number;
+  held_count: number;
+  latest_message_id: string;
+  latest_from: string;
+  latest_to: string;
+  latest_status: string;
+  latest_delivery_state: string;
+  latest_preview: string;
+  participants: string[];
+}
+
+interface MessageRecord {
+  id: string;
+  thread_id: string;
+  ref_id: string | null;
+  from_project: string;
+  from_conversation_id: string;
+  to_project: string;
+  topic: string;
+  status: string;
+  body: string;
+  hop_count: number;
+  created_at: string;
+}
+
+interface DeliveryRecord {
+  state: string;
+  effective_mode: string;
+  hold_reason: string | null;
+  acked_at: string | null;
+  acked_by_conversation_id: string | null;
+  ack_note: string | null;
+  approved_at: string | null;
+  approved_by: string | null;
+  dispatched_at: string | null;
+  last_error: string | null;
+}
+
+interface MessageWithDelivery {
+  message: MessageRecord;
+  delivery: DeliveryRecord;
+  mirror_path: string | null;
+}
+
+interface SessionWithState {
+  conversation_id: string;
+  project_alias: string;
+  role: string | null;
+  topics: string[];
+  accept_incoming: boolean;
+  last_seen_at: string;
+  run_state: string;
+}
+
+interface ProjectSummary {
+  alias: string;
+  delivery_mode: string;
+  allow_push: boolean;
+  allow_spawn_conversation: boolean;
+}
+
+interface AuditEvent {
+  timestamp: string;
+  event: string;
+  [key: string]: unknown;
+}
+
+interface SnapshotPayload {
+  home_dir: string;
+  mirror_enabled: boolean;
+  threads: ThreadSummary[];
+  held_messages: MessageWithDelivery[];
+  sessions: SessionWithState[];
+  projects: ProjectSummary[];
+  recent_audit: AuditEvent[];
+}
+
+interface ThreadDetailPayload {
+  thread: {
+    thread_id: string;
+    topic: string;
+    hop_count: number;
+    max_hops: number;
+  };
+  messages: MessageWithDelivery[];
+}
+
+type ActiveTab = "inbox" | "approvals" | "sessions" | "audit";
+type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER";
+
+const state = {
+  tab: "inbox" as ActiveTab,
+  projectFilter: "ALL",
+  statusFilter: "ALL" as StatusFilter,
+  selectedThreadId: null as string | null,
+  snapshot: null as SnapshotPayload | null,
+  threadDetail: null as ThreadDetailPayload | null,
+  composeOpen: false,
+  busy: false,
+  canUpdateContext: false,
+  toast: null as { text: string; isError?: boolean } | null,
+};
+
+let toastTimer: number | null = null;
+let pollTimer: number | null = null;
+
+const app = new App({ name: "agy-messenger-inbox", version: "0.1.0" }, {});
+
+function esc(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function relTime(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  const diffSec = Math.floor((Date.now() - t) / 1000);
+  if (diffSec < 60) return `${Math.max(diffSec, 0)}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return new Date(t).toLocaleDateString();
+}
+
+function showToast(text: string, isError = false): void {
+  state.toast = { text, isError };
+  render();
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    state.toast = null;
+    render();
+  }, 3500);
+}
+
+function parseToolJson<T>(result: unknown): T {
+  const res = result as {
+    isError?: boolean;
+    structuredContent?: T;
+    content?: Array<{ type?: string; text?: string }>;
+  };
+  if (res.isError) {
+    const errText = res.content?.[0]?.text ?? "Tool error";
+    try {
+      const parsed = JSON.parse(errText) as { message?: string };
+      throw new Error(parsed.message ?? errText);
+    } catch {
+      throw new Error(errText);
+    }
+  }
+  if (res.structuredContent !== undefined) {
+    return res.structuredContent;
+  }
+  const text = res.content?.[0]?.text;
+  if (!text) {
+    throw new Error("Empty tool response");
+  }
+  return JSON.parse(text) as T;
+}
+
+async function callAppTool<T>(
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  const res = await app.callServerTool({ name, arguments: args });
+  return parseToolJson<T>(res);
+}
+
+async function refreshAll(silent = false): Promise<void> {
+  if (!silent) {
+    state.busy = true;
+    render();
+  }
+  try {
+    const snap = await callAppTool<SnapshotPayload>("app_get_inbox_snapshot", {});
+    state.snapshot = snap;
+
+    if (!state.selectedThreadId && snap.threads.length > 0) {
+      state.selectedThreadId = snap.threads[0]!.thread_id;
+    }
+
+    if (state.selectedThreadId) {
+      try {
+        state.threadDetail = await callAppTool<ThreadDetailPayload>("app_read_thread", {
+          thread_or_msg_id: state.selectedThreadId,
+        });
+      } catch {
+        state.threadDetail = null;
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function selectThread(threadId: string): Promise<void> {
+  state.selectedThreadId = threadId;
+  render();
+  try {
+    state.threadDetail = await callAppTool<ThreadDetailPayload>("app_read_thread", {
+      thread_or_msg_id: threadId,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+  render();
+}
+
+async function handleApprove(msgId: string): Promise<void> {
+  try {
+    await callAppTool("app_approve_owner_gate", { message_id: msgId });
+    showToast(`Approved ${msgId} — released for delivery & hop_count reset.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleDismiss(msgId: string): Promise<void> {
+  try {
+    await callAppTool("app_dismiss_held", { message_id: msgId });
+    showToast(`Dismissed held message ${msgId}.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleOpenMirrorFile(filePath: string): Promise<void> {
+  try {
+    const uri = filePath.startsWith("file://") ? filePath : `file://${filePath}`;
+    const res = await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri },
+      },
+      z.object({ isError: z.boolean().optional() }).passthrough(),
+    );
+    if (res?.isError) {
+      await navigator.clipboard?.writeText(filePath).catch(() => {});
+      showToast(`Path copied (preview available in side pane): ${filePath}`);
+    }
+  } catch {
+    await navigator.clipboard?.writeText(filePath).catch(() => {});
+    showToast(`Copied mirror path: ${filePath}`);
+  }
+}
+
+async function handleAttachThreadToChat(): Promise<void> {
+  if (!state.threadDetail || !state.canUpdateContext) return;
+  const t = state.threadDetail.thread;
+  const lines = [
+    `Inter-Project Thread ${t.thread_id} — ${t.topic} (hops ${t.hop_count}/${t.max_hops}):`,
+    ...state.threadDetail.messages.map(
+      (item) =>
+        `- ${item.message.id} [${item.message.from_project} -> ${item.message.to_project}] (${item.message.status}/${item.delivery.state}): ${item.message.body}`,
+    ),
+  ];
+  try {
+    await app.updateModelContext({
+      content: [
+        {
+          type: "text",
+          text: lines.join("\n"),
+        },
+      ],
+    });
+    showToast(`Attached ${t.thread_id} to your next chat message.`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleToggleIncoming(
+  conversationId: string,
+  acceptIncoming: boolean,
+): Promise<void> {
+  try {
+    await callAppTool("app_toggle_session_incoming", {
+      conversation_id: conversationId,
+      accept_incoming: acceptIncoming,
+    });
+    showToast(`Updated routing for ${conversationId.slice(0, 8)}…`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleToggleProjectMode(
+  alias: string,
+  nextMode: "push" | "passive",
+): Promise<void> {
+  try {
+    await callAppTool("app_set_project_delivery_mode", {
+      project_alias: alias,
+      delivery_mode: nextMode,
+    });
+    showToast(`${alias} delivery mode set to ${nextMode}.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+function getFilteredThreads(): ThreadSummary[] {
+  const threads = state.snapshot?.threads ?? [];
+  return threads.filter((t) => {
+    if (
+      state.projectFilter !== "ALL" &&
+      !t.participants.includes(state.projectFilter)
+    ) {
+      return false;
+    }
+    if (state.statusFilter === "UNREAD") {
+      return t.unread_count > 0 || t.held_count > 0;
+    }
+    if (state.statusFilter !== "ALL") {
+      return t.latest_status === state.statusFilter;
+    }
+    return true;
+  });
+}
+
+function getProjectOptions(): string[] {
+  const set = new Set<string>();
+  for (const p of state.snapshot?.projects ?? []) set.add(p.alias);
+  for (const s of state.snapshot?.sessions ?? []) set.add(s.project_alias);
+  return Array.from(set).sort();
+}
+
+function renderInboxTab(): string {
+  const threads = getFilteredThreads();
+  const projects = getProjectOptions();
+  const filters: StatusFilter[] = [
+    "ALL",
+    "UNREAD",
+    "OPEN",
+    "PROPOSED",
+    "AGREED",
+    "NEEDS-OWNER",
+  ];
+
+  const threadCards =
+    threads.length === 0
+      ? `<div class="empty">No matching threads.</div>`
+      : threads
+          .map((t) => {
+            const selected = t.thread_id === state.selectedThreadId ? "selected" : "";
+            return `
+              <div class="thread-card ${selected}" data-select-thread="${esc(t.thread_id)}">
+                <div class="thread-card-head">
+                  <span class="thread-topic">${esc(t.topic)}</span>
+                  <span class="badge status-${esc(t.latest_status)}">${esc(t.latest_status)}</span>
+                </div>
+                <div class="thread-meta">
+                  <span>${esc(t.latest_from)} &rarr; ${esc(t.latest_to)}</span>
+                  <span>&middot;</span>
+                  <span class="mono">${t.message_count} msg${t.message_count === 1 ? "" : "s"}</span>
+                  <span>&middot;</span>
+                  <span>hops ${t.hop_count}/${t.max_hops}</span>
+                  ${t.held_count > 0 ? `<span class="badge state-held_owner">${t.held_count} HELD</span>` : ""}
+                  ${t.unread_count > 0 ? `<span class="badge state-pending">${t.unread_count} unread</span>` : ""}
+                  <span style="margin-left:auto">${esc(relTime(t.updated_at))}</span>
+                </div>
+                <div class="thread-preview">${esc(t.latest_preview)}</div>
+              </div>
+            `;
+          })
+          .join("");
+
+  let detailHtml = `<div class="empty">Select a thread to inspect its timeline.</div>`;
+  if (state.threadDetail) {
+    const td = state.threadDetail;
+    const latestMsg = td.messages[td.messages.length - 1]?.message;
+    const defaultReplyTo =
+      latestMsg && latestMsg.from_project !== "owner"
+        ? latestMsg.from_project
+        : latestMsg?.to_project ?? projects[0] ?? "";
+
+    const msgCards = td.messages
+      .map((item) => {
+        const m = item.message;
+        const d = item.delivery;
+        const isHeld = d.state === "held_owner";
+        return `
+          <div class="msg-card ${isHeld ? "held" : ""}">
+            <div class="msg-head">
+              <div class="msg-route">
+                <span class="mono">${esc(m.id)}</span>
+                <span>${esc(m.from_project)} &rarr; ${esc(m.to_project)}</span>
+                <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
+                <span class="badge state-${esc(d.state)}">${esc(d.state)}</span>
+                ${d.hold_reason ? `<span class="badge state-held_owner">${esc(d.hold_reason)}</span>` : ""}
+              </div>
+              <span class="mono" style="color:var(--fg-2)">hop ${m.hop_count} &middot; ${esc(relTime(m.created_at))}</span>
+            </div>
+            <div class="msg-body">${esc(m.body)}</div>
+            <div class="msg-foot">
+              <div>
+                <span>mode: <b>${esc(d.effective_mode)}</b></span>
+                ${d.acked_at ? ` &middot; acked ${esc(relTime(d.acked_at))}` : ""}
+                ${d.approved_at ? ` &middot; approved by ${esc(d.approved_by ?? "owner")}` : ""}
+                ${item.mirror_path ? ` &middot; <button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
+              </div>
+              ${
+                isHeld
+                  ? `<div style="display:flex;gap:6px">
+                      <button class="btn btn-sm btn-success" data-approve="${esc(m.id)}">Approve &amp; Dispatch</button>
+                      <button class="btn btn-sm btn-danger" data-dismiss="${esc(m.id)}">Dismiss</button>
+                    </div>`
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    detailHtml = `
+      <div class="detail-header">
+        <div>
+          <div class="detail-title">${esc(td.thread.topic)}</div>
+          <div class="detail-sub">${esc(td.thread.thread_id)} &middot; hops ${td.thread.hop_count}/${td.thread.max_hops} &middot; ${td.messages.length} message(s)</div>
+        </div>
+        <div style="display:flex;gap:6px">
+          ${
+            state.canUpdateContext
+              ? `<button class="btn btn-sm" id="btn-attach-thread">Attach to Chat</button>`
+              : ""
+          }
+        </div>
+      </div>
+      <div class="messages-scroll">${msgCards}</div>
+      <form class="reply-box" id="quick-reply-form">
+        <input type="hidden" name="thread_id" value="${esc(td.thread.thread_id)}" />
+        <input type="hidden" name="ref_id" value="${esc(latestMsg?.id ?? "")}" />
+        <input type="hidden" name="topic" value="${esc(td.thread.topic)}" />
+        <textarea name="body" placeholder="Reply as owner (resets thread hop_count to 0)..." rows="2" required></textarea>
+        <div class="reply-controls">
+          <div class="reply-selects">
+            <select name="to_project" aria-label="Target project">
+              ${projects
+                .map(
+                  (p) =>
+                    `<option value="${esc(p)}" ${p === defaultReplyTo ? "selected" : ""}>to: ${esc(p)}</option>`,
+                )
+                .join("")}
+            </select>
+            <select name="status" aria-label="Status">
+              <option value="OPEN">OPEN</option>
+              <option value="PROPOSED">PROPOSED</option>
+              <option value="AGREED">AGREED</option>
+              <option value="CLOSED">CLOSED</option>
+            </select>
+            <select name="delivery_mode" aria-label="Delivery mode">
+              <option value="auto">mode: auto</option>
+              <option value="push">mode: push</option>
+              <option value="passive">mode: passive</option>
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary">Send Reply</button>
+        </div>
+      </form>
+    `;
+  }
+
+  return `
+    <div class="split">
+      <div class="pane-left">
+        <div class="filters">
+          <div class="filter-row">
+            <select id="project-filter" aria-label="Filter by project">
+              <option value="ALL" ${state.projectFilter === "ALL" ? "selected" : ""}>All Projects</option>
+              ${projects
+                .map(
+                  (p) =>
+                    `<option value="${esc(p)}" ${state.projectFilter === p ? "selected" : ""}>${esc(p)}</option>`,
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="filter-pills">
+            ${filters
+              .map(
+                (f) =>
+                  `<button class="pill ${state.statusFilter === f ? "active" : ""}" data-status-filter="${f}">${f}</button>`,
+              )
+              .join("")}
+          </div>
+        </div>
+        <div class="thread-list">${threadCards}</div>
+      </div>
+      <div class="pane-right">${detailHtml}</div>
+    </div>
+  `;
+}
+
+function renderApprovalsTab(): string {
+  const held = state.snapshot?.held_messages ?? [];
+  if (held.length === 0) {
+    return `
+      <div class="section-scroll">
+        <div class="empty">
+          No messages currently awaiting owner approval.<br/>
+          Messages with <code>status: "NEEDS-OWNER"</code> or threads hitting <code>max_hops</code> appear here before reaching target agents.
+        </div>
+      </div>
+    `;
+  }
+
+  const cards = held
+    .map((item) => {
+      const m = item.message;
+      const d = item.delivery;
+      return `
+        <div class="msg-card held">
+          <div class="msg-head">
+            <div class="msg-route">
+              <span class="mono">${esc(m.id)}</span>
+              <span>${esc(m.from_project)} &rarr; ${esc(m.to_project)}</span>
+              <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
+              <span class="badge state-held_owner">${esc(d.hold_reason ?? "NEEDS_OWNER")}</span>
+            </div>
+            <span class="mono" style="color:var(--fg-2)">${esc(m.thread_id)} &middot; ${esc(relTime(m.created_at))}</span>
+          </div>
+          <div class="msg-body"><strong>${esc(m.topic)}</strong>\n\n${esc(m.body)}</div>
+          <div class="msg-foot">
+            <span>Hidden from target agent until approved.</span>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-sm btn-success" data-approve="${esc(m.id)}">Approve &amp; Dispatch</button>
+              <button class="btn btn-sm btn-danger" data-dismiss="${esc(m.id)}">Dismiss</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `<div class="section-scroll">${cards}</div>`;
+}
+
+function renderSessionsTab(): string {
+  const projects = state.snapshot?.projects ?? [];
+  const sessions = state.snapshot?.sessions ?? [];
+
+  const projCards = projects
+    .map((p) => {
+      const isPush = p.delivery_mode === "push";
+      return `
+        <div class="proj-card">
+          <div>
+            <div style="font-weight:600">${esc(p.alias)}</div>
+            <div style="font-size:11px;color:var(--fg-2)">mode: <b>${esc(p.delivery_mode)}</b></div>
+          </div>
+          <button class="btn btn-sm ${isPush ? "btn-primary" : ""}" data-toggle-proj-mode="${esc(p.alias)}" data-next-mode="${isPush ? "passive" : "push"}">
+            ${isPush ? "Push ON" : "Passive"}
+          </button>
+        </div>
+      `;
+    })
+    .join("");
+
+  const rows =
+    sessions.length === 0
+      ? `<tr><td colspan="6" class="empty">No registered sessions yet.</td></tr>`
+      : sessions
+          .map((s) => {
+            const dotClass =
+              s.run_state === "RUN_STATE_IDLE"
+                ? "idle"
+                : s.run_state === "RUN_STATE_RUNNING" ||
+                    s.run_state === "RUN_STATE_CANCELLING"
+                  ? "running"
+                  : "offline";
+            const stateLabel =
+              s.run_state === "RUN_STATE_IDLE"
+                ? "IDLE"
+                : s.run_state === "RUN_STATE_RUNNING"
+                  ? "RUNNING"
+                  : s.run_state === "NOT_FOUND"
+                    ? "CLOSED"
+                    : "UNKNOWN";
+            return `
+              <tr>
+                <td><b>${esc(s.project_alias)}</b></td>
+                <td><span class="dot ${dotClass}"></span><span class="mono">${stateLabel}</span></td>
+                <td>${s.role ? `<span class="badge">${esc(s.role)}</span>` : `<span style="color:var(--fg-3)">-</span>`}</td>
+                <td>
+                  <button class="btn btn-sm mono" data-copy="${esc(s.conversation_id)}" title="Copy conversation ID">
+                    ${esc(s.conversation_id.slice(0, 8))}&hellip;
+                  </button>
+                </td>
+                <td style="color:var(--fg-2)">${esc(relTime(s.last_seen_at))}</td>
+                <td>
+                  <button class="btn btn-sm" data-toggle-incoming="${esc(s.conversation_id)}" data-next-incoming="${s.accept_incoming ? "false" : "true"}">
+                    ${s.accept_incoming ? "Accepting" : "Muted"}
+                  </button>
+                </td>
+              </tr>
+            `;
+          })
+          .join("");
+
+  return `
+    <div class="section-scroll">
+      <div>
+        <h3 class="section-title">Project Delivery Modes</h3>
+        <div class="card-grid">${projCards || `<div class="empty">No projects configured in config.json.</div>`}</div>
+      </div>
+      <div>
+        <h3 class="section-title">Registered Antigravity Sessions (${sessions.length})</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Project</th>
+                <th>Live State</th>
+                <th>Role</th>
+                <th>Conversation ID</th>
+                <th>Last Seen</th>
+                <th>Routing</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderAuditTab(): string {
+  const events = state.snapshot?.recent_audit ?? [];
+  const rows =
+    events.length === 0
+      ? `<tr><td colspan="3" class="empty">No audit events recorded yet.</td></tr>`
+      : events
+          .map((ev) => {
+            const { timestamp, event, ...rest } = ev;
+            const badgeClass =
+              event === "policy_rejected"
+                ? "state-failed"
+                : event.includes("approved") || event.includes("dispatched")
+                  ? "state-acked"
+                  : event.includes("held")
+                    ? "state-held_owner"
+                    : "";
+            return `
+              <tr>
+                <td class="mono" style="white-space:nowrap;color:var(--fg-2)">${esc(relTime(timestamp))}</td>
+                <td><span class="badge ${badgeClass}">${esc(event)}</span></td>
+                <td class="mono" style="word-break:break-word;color:var(--fg-2)">${esc(JSON.stringify(rest))}</td>
+              </tr>
+            `;
+          })
+          .join("");
+
+  return `
+    <div class="section-scroll">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>When</th>
+              <th>Event</th>
+              <th>Metadata (payloads never logged)</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function renderComposeModal(): string {
+  if (!state.composeOpen) return "";
+  const projects = getProjectOptions();
+  return `
+    <div class="modal-backdrop" id="compose-backdrop">
+      <form class="modal" id="compose-form">
+        <div class="modal-head">
+          <span>Compose Owner Message</span>
+          <button type="button" class="btn btn-sm" id="btn-close-compose">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="field-grid">
+            <div class="field">
+              <label>To Project</label>
+              <select name="to_project" required>
+                ${projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field">
+              <label>Delivery Mode</label>
+              <select name="delivery_mode">
+                <option value="auto">auto (project default)</option>
+                <option value="push">push (wake idle session)</option>
+                <option value="passive">passive (next turn)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label>Topic</label>
+              <input type="text" name="topic" placeholder="e.g. schema-v2-sync" required />
+            </div>
+            <div class="field">
+              <label>Status</label>
+              <select name="status">
+                <option value="OPEN">OPEN</option>
+                <option value="PROPOSED">PROPOSED</option>
+                <option value="AGREED">AGREED</option>
+                <option value="CLOSED">CLOSED</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Message (Markdown)</label>
+            <textarea name="body" rows="5" placeholder="Write instructions or handoff details..." required></textarea>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" id="btn-cancel-compose">Cancel</button>
+          <button type="submit" class="btn btn-primary">Send Message</button>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+function render(): void {
+  const root = document.getElementById("app");
+  if (!root) return;
+
+  const heldCount = state.snapshot?.held_messages.length ?? 0;
+  const unreadCount = (state.snapshot?.threads ?? []).reduce(
+    (sum, t) => sum + t.unread_count,
+    0,
+  );
+  const sessionCount = state.snapshot?.sessions.length ?? 0;
+
+  let tabBody = "";
+  if (!state.snapshot) {
+    tabBody = `<div class="empty">Loading Inter-Project Messenger state...</div>`;
+  } else if (state.tab === "inbox") {
+    tabBody = renderInboxTab();
+  } else if (state.tab === "approvals") {
+    tabBody = renderApprovalsTab();
+  } else if (state.tab === "sessions") {
+    tabBody = renderSessionsTab();
+  } else {
+    tabBody = renderAuditTab();
+  }
+
+  root.innerHTML = `
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-mark">IM</div>
+        <div class="brand-title">Inter-Project Messenger</div>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn" id="btn-refresh" ${state.busy ? "disabled" : ""}>Refresh</button>
+        <button class="btn btn-primary" id="btn-open-compose">+ Compose</button>
+      </div>
+    </div>
+    <div class="tabbar">
+      <button class="tab-btn ${state.tab === "inbox" ? "active" : ""}" data-tab="inbox">
+        Inbox ${unreadCount > 0 ? `<span class="count-pill info">${unreadCount}</span>` : ""}
+      </button>
+      <button class="tab-btn ${state.tab === "approvals" ? "active" : ""}" data-tab="approvals">
+        Approvals ${heldCount > 0 ? `<span class="count-pill warn">${heldCount}</span>` : `<span class="count-pill">0</span>`}
+      </button>
+      <button class="tab-btn ${state.tab === "sessions" ? "active" : ""}" data-tab="sessions">
+        Sessions <span class="count-pill">${sessionCount}</span>
+      </button>
+      <button class="tab-btn ${state.tab === "audit" ? "active" : ""}" data-tab="audit">
+        Audit Log
+      </button>
+    </div>
+    <div class="main">${tabBody}</div>
+    ${renderComposeModal()}
+    ${state.toast ? `<div class="toast ${state.toast.isError ? "error" : ""}">${esc(state.toast.text)}</div>` : ""}
+  `;
+
+  bindEvents();
+}
+
+function bindEvents(): void {
+  document.getElementById("btn-refresh")?.addEventListener("click", () => {
+    void refreshAll(false);
+  });
+
+  document.getElementById("btn-open-compose")?.addEventListener("click", () => {
+    state.composeOpen = true;
+    render();
+  });
+
+  document.getElementById("btn-close-compose")?.addEventListener("click", () => {
+    state.composeOpen = false;
+    render();
+  });
+
+  document.getElementById("btn-cancel-compose")?.addEventListener("click", () => {
+    state.composeOpen = false;
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-tab]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.tab = el.dataset.tab as ActiveTab;
+      render();
+    });
+  });
+
+  document.getElementById("project-filter")?.addEventListener("change", (ev) => {
+    state.projectFilter = (ev.target as HTMLSelectElement).value;
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-status-filter]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.statusFilter = el.dataset.statusFilter as StatusFilter;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-select-thread]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.selectThread;
+      if (id) void selectThread(id);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-approve]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.approve;
+      if (id) void handleApprove(id);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-dismiss]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.dismiss;
+      if (id) void handleDismiss(id);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-file]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const path = el.dataset.openFile;
+      if (path) void handleOpenMirrorFile(path);
+    });
+  });
+
+  document.getElementById("btn-attach-thread")?.addEventListener("click", () => {
+    void handleAttachThreadToChat();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-copy]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const val = el.dataset.copy;
+      if (val) {
+        void navigator.clipboard?.writeText(val).catch(() => {});
+        showToast(`Copied ${val}`);
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-incoming]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.toggleIncoming;
+      const next = el.dataset.nextIncoming === "true";
+      if (id) void handleToggleIncoming(id, next);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-proj-mode]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const alias = el.dataset.toggleProjMode;
+      const nextMode = el.dataset.nextMode as "push" | "passive";
+      if (alias && (nextMode === "push" || nextMode === "passive")) {
+        void handleToggleProjectMode(alias, nextMode);
+      }
+    });
+  });
+
+  document.getElementById("quick-reply-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const form = ev.target as HTMLFormElement;
+    const fd = new FormData(form);
+    const body = String(fd.get("body") ?? "").trim();
+    if (!body) return;
+    void (async () => {
+      try {
+        await callAppTool("app_compose_message", {
+          to_project: String(fd.get("to_project") ?? ""),
+          topic: String(fd.get("topic") ?? "reply"),
+          body,
+          status: String(fd.get("status") ?? "OPEN"),
+          delivery_mode: String(fd.get("delivery_mode") ?? "auto"),
+          thread_id: String(fd.get("thread_id") ?? "") || undefined,
+          ref_id: String(fd.get("ref_id") ?? "") || undefined,
+        });
+        showToast("Reply sent.");
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+
+  document.getElementById("compose-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const form = ev.target as HTMLFormElement;
+    const fd = new FormData(form);
+    const body = String(fd.get("body") ?? "").trim();
+    const topic = String(fd.get("topic") ?? "").trim();
+    if (!body || !topic) return;
+    void (async () => {
+      try {
+        const res = await callAppTool<{ id: string; thread_id: string }>(
+          "app_compose_message",
+          {
+            to_project: String(fd.get("to_project") ?? ""),
+            topic,
+            body,
+            status: String(fd.get("status") ?? "OPEN"),
+            delivery_mode: String(fd.get("delivery_mode") ?? "auto"),
+          },
+        );
+        state.composeOpen = false;
+        state.selectedThreadId = res.thread_id;
+        state.tab = "inbox";
+        showToast(`Sent ${res.id}`);
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+}
+
+function isUserTyping(): boolean {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select";
+}
+
+async function boot(): Promise<void> {
+  // Register ALL handlers BEFORE calling app.connect()
+  app.ontoolinput = ({ arguments: args }) => {
+    const a = (args ?? {}) as { project?: string; tab?: ActiveTab; thread_id?: string };
+    if (a.project) state.projectFilter = a.project;
+    if (a.tab && ["inbox", "approvals", "sessions", "audit"].includes(a.tab)) {
+      state.tab = a.tab;
+    }
+    if (a.thread_id) state.selectedThreadId = a.thread_id;
+    render();
+  };
+
+  app.ontoolresult = () => {
+    void refreshAll(true);
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    if (ctx.theme) applyDocumentTheme(ctx.theme);
+    if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  };
+
+  await app.connect();
+
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+  const caps = app.getHostCapabilities();
+  state.canUpdateContext = Boolean(caps?.updateModelContext);
+
+  await refreshAll(false);
+
+  // Lightweight background refresh while not actively typing/composing
+  pollTimer = window.setInterval(() => {
+    if (!state.composeOpen && !isUserTyping()) {
+      void refreshAll(true);
+    }
+  }, 4000);
+}
+
+void boot();

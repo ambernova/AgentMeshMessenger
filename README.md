@@ -14,7 +14,7 @@ Coordinating work across multiple independent repositories (each with its own An
 2. **Lifecycle Hooks (`SessionStart` / `PreInvocation`)** for automatic session registration and zero-friction passive inbox injection
 3. **Owner CLI (`agy-messenger`)** for inspecting held messages and releasing `NEEDS-OWNER` / `MAX_HOPS` gates
 4. **Phase 2: Background Sidecar Push Router** (`agy-messenger-router` using `agentapi send-message` + `ConversationService`) for opt-in active wake-up of idle target sessions with backoff and governance guardrails
-5. **Phase 3 (Planned): MCP App UI** (`global` sidebar / `aux_pane`) for a unified cross-project inbox and one-click approval control plane
+5. **Phase 3: MCP App Unified Inbox UI** (`ui://agy-messenger/inbox.html` in the **global** left sidebar and **aux_pane** side pane) with app-only (`visibility: ["app"]`) owner approvals, live session roster, quick-compose, and audit log viewer
 
 ## Repository Layout
 
@@ -28,6 +28,7 @@ agy-inter-project-messenger/
 │   ├── mcp/                         # Stdio MCP server (7 model tools; no model-visible approve tool)
 │   ├── hooks/                       # Fast bundled SessionStart & PreInvocation lifecycle hooks
 │   ├── router/                      # Phase 2 active push sidecar router (agentapi + ConversationService)
+│   ├── ui/                          # Phase 3 MCP App Unified Inbox UI (bundled into single-file inbox.html)
 │   └── cli/                         # Human owner CLI (init, status, inbox, read, approve, install, install-sidecar)
 ├── plugin/                          # Global Antigravity plugin manifests, rules & skill
 │   ├── plugin.json

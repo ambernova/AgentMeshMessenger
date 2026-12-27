@@ -1,7 +1,52 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { BusError, MessageBus } from "../core/bus.js";
 import { DELIVERY_MODES, MESSAGE_STATUSES } from "../core/types.js";
+import { LiveAntigravityClient } from "../router/client.js";
+
+export const INBOX_APP_URI = "ui://agy-messenger/inbox.html";
+export const INBOX_APP_MIME = "text/html;profile=mcp-app";
+
+const APP_ONLY_META = {
+  ui: { visibility: ["app"] },
+};
+
+const INBOX_ENTRYPOINT_META = {
+  ui: { resourceUri: INBOX_APP_URI },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      {
+        type: "aux_pane",
+        title: "Inter-Project Inbox",
+        hideFloatingComposer: true,
+      },
+      {
+        type: "global",
+        title: "Inter-Project Inbox",
+      },
+    ],
+  },
+};
+
+function loadInboxHtml(): string {
+  const candidates = [
+    process.env.AGY_MESSENGER_APP_HTML,
+    join(dirname(fileURLToPath(import.meta.url)), "inbox.html"),
+    join(process.cwd(), "dist", "inbox.html"),
+  ].filter((p): p is string => Boolean(p && p.trim().length > 0));
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return readFileSync(candidate, "utf8");
+    }
+  }
+  throw new Error(
+    "Unified Inbox HTML bundle (inbox.html) not found. Run `pnpm run build` first.",
+  );
+}
 
 function formatError(err: unknown) {
   if (err instanceof BusError) {
@@ -35,7 +80,7 @@ function formatError(err: unknown) {
   };
 }
 
-function formatSuccess(payload: unknown) {
+function formatSuccess(payload: object) {
   return {
     content: [
       {
@@ -43,6 +88,7 @@ function formatSuccess(payload: unknown) {
         text: JSON.stringify(payload, null, 2),
       },
     ],
+    structuredContent: payload as Record<string, unknown>,
   };
 }
 
@@ -305,7 +351,316 @@ export function createMessengerMcpServer(
         const result = withBus((bus) =>
           bus.exportMarkdown({ ...args, is_owner: false }),
         );
-        return formatSuccess(result);
+        return formatSuccess(result as unknown as Record<string, unknown>);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: MCP App Unified Inbox UI Resource + Entrypoint + App-Only Tools
+  // ---------------------------------------------------------------------------
+
+  server.registerResource(
+    "inter-project-inbox-ui",
+    INBOX_APP_URI,
+    {
+      title: "Inter-Project Messenger Inbox",
+      description:
+        "Unified cross-project inbox, NEEDS-OWNER approval queue, session roster, and owner quick-compose UI.",
+      mimeType: INBOX_APP_MIME,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: INBOX_APP_URI,
+          mimeType: INBOX_APP_MIME,
+          text: loadInboxHtml(),
+        },
+      ],
+    }),
+  );
+
+  // Model-visible + UI entrypoint tool (all arguments optional for `{}` launches).
+  // Never includes held_owner bodies in its CallToolResult so models never read them.
+  server.registerTool(
+    "bus_open_inbox",
+    {
+      title: "Inter-Project Inbox",
+      description:
+        "Open the interactive Inter-Project Messenger Inbox UI in the side pane or global sidebar.",
+      inputSchema: {
+        project: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional initial project alias filter."),
+        tab: z
+          .enum(["inbox", "approvals", "sessions", "audit"])
+          .optional()
+          .describe("Optional initial tab to open."),
+        thread_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional initial thread_id to focus."),
+      },
+      _meta: INBOX_ENTRYPOINT_META,
+    },
+    async (args) => {
+      try {
+        const summary = withBus((bus) => {
+          const threads = bus.listThreadSummaries(50);
+          const sessions = bus.listSessions();
+          const unreadCount = threads.reduce((acc, t) => acc + t.unread_count, 0);
+          const heldCount = threads.reduce((acc, t) => acc + t.held_count, 0);
+          return {
+            opened: true,
+            project: args.project ?? "ALL",
+            tab: args.tab ?? (heldCount > 0 ? "approvals" : "inbox"),
+            thread_id: args.thread_id ?? null,
+            counts: {
+              threads: threads.length,
+              unread: unreadCount,
+              held_owner: heldCount,
+              sessions: sessions.length,
+            },
+          };
+        });
+        return formatSuccess(summary);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  // App-only tools (visibility: ["app"]) — hidden from LLMs, callable only by the Inbox UI
+  server.registerTool(
+    "app_get_inbox_snapshot",
+    {
+      title: "Get Owner Inbox Snapshot",
+      description: "App-only: Fetch full cross-project threads, held approvals, sessions, and audit log.",
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      try {
+        const base = withBus((bus) => {
+          const cfg = bus.getConfig();
+          const threads = bus.listThreadSummaries(100);
+          const inboxAll = bus.getInbox({
+            unread_only: true,
+            include_held: true,
+            include_held_bodies: true,
+            limit: 200,
+          });
+          const heldMessages = inboxAll.messages.filter(
+            (m) => m.delivery.state === "held_owner",
+          );
+          const sessions = bus.listSessions();
+          const projects = Object.entries(cfg.projects)
+            .map(([alias, proj]) => ({
+              alias,
+              delivery_mode: proj.delivery_mode ?? cfg.default_delivery_mode,
+              allow_push: proj.allow_push !== false,
+              allow_spawn_conversation: Boolean(proj.allow_spawn_conversation),
+            }))
+            .sort((a, b) => a.alias.localeCompare(b.alias));
+          const recentAudit = bus.readRecentAuditEvents(50);
+          return {
+            home_dir: bus.paths.homeDir,
+            mirror_enabled: cfg.mirror.enabled,
+            threads,
+            held_messages: heldMessages,
+            sessions,
+            projects,
+            recent_audit: recentAudit,
+          };
+        });
+
+        // Probe live runState for up to 20 most recent sessions in parallel
+        const runtimeClient = new LiveAntigravityClient();
+        const sessionsWithState = await Promise.all(
+          base.sessions.map(async (s, idx) => {
+            const runState =
+              idx < 20
+                ? await runtimeClient.getConversationRunState(s.conversation_id)
+                : "UNAVAILABLE";
+            return {
+              ...s,
+              run_state: runState,
+            };
+          }),
+        );
+
+        return formatSuccess({
+          ...base,
+          sessions: sessionsWithState,
+        });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_read_thread",
+    {
+      title: "Read Full Thread (Owner)",
+      description: "App-only: Retrieve full unredacted thread history for the owner Inbox UI.",
+      inputSchema: {
+        thread_or_msg_id: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const result = withBus((bus) =>
+          bus.readThread({
+            thread_or_msg_id: args.thread_or_msg_id,
+            is_owner: true,
+          }),
+        );
+        return formatSuccess(result as unknown as Record<string, unknown>);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_approve_owner_gate",
+    {
+      title: "Approve Held Message (Owner)",
+      description: "App-only: Approve a NEEDS-OWNER or MAX_HOPS held message and reset thread hop_count.",
+      inputSchema: {
+        message_id: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const result = withBus((bus) =>
+          bus.approveOwnerGate(args.message_id, "owner-ui"),
+        );
+        return formatSuccess(result as unknown as Record<string, unknown>);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_dismiss_held",
+    {
+      title: "Dismiss Held Message (Owner)",
+      description: "App-only: Dismiss a held_owner message without delivering it to the target agent.",
+      inputSchema: {
+        message_id: z.string().min(1),
+        reason: z.string().max(300).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const result = withBus((bus) =>
+          bus.dismissHeldMessage(
+            args.message_id,
+            "owner-ui",
+            args.reason ?? "Dismissed by owner in Inbox UI",
+          ),
+        );
+        return formatSuccess(result as unknown as Record<string, unknown>);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_compose_message",
+    {
+      title: "Compose Owner Message",
+      description: "App-only: Send a message or thread reply originated by the human owner.",
+      inputSchema: {
+        to_project: z.string().min(1),
+        topic: z.string().min(1).max(160),
+        body: z.string().min(1),
+        status: z.enum(MESSAGE_STATUSES).optional().default("OPEN"),
+        delivery_mode: z.enum(DELIVERY_MODES).optional().default("auto"),
+        thread_id: z.string().min(1).optional(),
+        ref_id: z.string().min(1).optional(),
+        to_conversation_id: z.string().min(1).optional(),
+        to_role: z.string().min(1).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const result = withBus((bus) => bus.sendOwnerMessage(args));
+        return formatSuccess({
+          id: result.message.id,
+          thread_id: result.message.thread_id,
+          to_project: result.message.to_project,
+          status: result.message.status,
+          delivery_state: result.delivery.state,
+          effective_mode: result.delivery.effective_mode,
+          mirror_path: result.mirror_path,
+        });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_toggle_session_incoming",
+    {
+      title: "Toggle Session Incoming Routing",
+      description: "App-only: Toggle accept_incoming for a registered session.",
+      inputSchema: {
+        conversation_id: z.string().min(1),
+        accept_incoming: z.boolean(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const session = withBus((bus) => bus.updateSessionRegistration(args));
+        return formatSuccess({ session });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_set_project_delivery_mode",
+    {
+      title: "Set Project Delivery Mode",
+      description: "App-only: Toggle a project between passive and push delivery in config.json.",
+      inputSchema: {
+        project_alias: z.string().min(1),
+        delivery_mode: z.enum(["passive", "push"]),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const config = withBus((bus) =>
+          bus.setProjectDeliveryMode(args.project_alias, args.delivery_mode),
+        );
+        return formatSuccess({
+          project_alias: args.project_alias,
+          delivery_mode: args.delivery_mode,
+          projects: config.projects,
+        });
       } catch (err) {
         return formatError(err);
       }

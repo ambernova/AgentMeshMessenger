@@ -44,18 +44,29 @@ describe("MCP Server Stdio Integration & Concurrent SQLite WAL Stress", () => {
 
     try {
       const { tools } = await client.listTools();
-      const toolNames = tools.map((t) => t.name).sort();
-      assert.deepEqual(toolNames, [
+      const modelVisibleTools = tools
+        .filter((t) => {
+          const vis = (t._meta?.ui as { visibility?: string[] } | undefined)?.visibility;
+          return !vis || vis.includes("model");
+        })
+        .map((t) => t.name)
+        .sort();
+
+      assert.deepEqual(modelVisibleTools, [
         "bus_ack",
         "bus_export_markdown",
         "bus_inbox",
         "bus_list_sessions",
+        "bus_open_inbox",
         "bus_read_thread",
         "bus_register_session",
         "bus_send",
       ]);
-      // Critical security invariant: no model-visible owner approval tool
-      assert.ok(!toolNames.includes("bus_approve_owner_gate"));
+      // Critical security invariant: NO owner approval/dismiss/compose tools visible to models
+      assert.ok(!modelVisibleTools.includes("bus_approve_owner_gate"));
+      assert.ok(!modelVisibleTools.includes("app_approve_owner_gate"));
+      assert.ok(!modelVisibleTools.includes("app_dismiss_held"));
+      assert.ok(!modelVisibleTools.includes("app_compose_message"));
 
       // Register role on beta
       const regRes = await client.callTool({
