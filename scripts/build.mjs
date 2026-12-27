@@ -86,6 +86,13 @@ if (existsSync(pluginSrcDir)) {
       chmodSync(dest, 0o755);
     }
   }
+  // Also expose executable `agy-messenger` command in plugin bin/ (auto-added to PATH)
+  const cliSrc = join(distDir, "cli.mjs");
+  if (existsSync(cliSrc)) {
+    const cliNamed = join(pluginBinDir, "agy-messenger");
+    cpSync(cliSrc, cliNamed, { force: true });
+    chmodSync(cliNamed, 0o755);
+  }
 }
 
 console.log("Build completed successfully.");

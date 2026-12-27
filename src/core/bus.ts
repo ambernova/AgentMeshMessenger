@@ -352,13 +352,27 @@ export class MessageBus {
         .get(input.conversation_id) as SessionRow | undefined;
 
       if (existing) {
+        const aliasChanged = existing.project_alias !== alias;
         this.db
           .prepare(
             `UPDATE sessions
-             SET project_alias = ?, workspace_paths_json = ?, cwd = ?, model_name = COALESCE(?, model_name), last_seen_at = ?
+             SET project_alias = ?,
+                 workspace_paths_json = ?,
+                 cwd = ?,
+                 model_name = COALESCE(?, model_name),
+                 identity_injected_at = CASE WHEN ? = 1 THEN NULL ELSE identity_injected_at END,
+                 last_seen_at = ?
              WHERE conversation_id = ?`,
           )
-          .run(alias, pathsJson, cwd, input.model_name ?? null, now, input.conversation_id);
+          .run(
+            alias,
+            pathsJson,
+            cwd,
+            input.model_name ?? null,
+            aliasChanged ? 1 : 0,
+            now,
+            input.conversation_id,
+          );
       } else {
         this.db
           .prepare(
