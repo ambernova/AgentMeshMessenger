@@ -467,6 +467,14 @@ export class MessageBus {
     const config = this.getConfig();
     const senderSession = this.getSession(input.conversation_id);
     if (!senderSession) {
+      const countRow = this.db.prepare("SELECT COUNT(*) AS c FROM sessions").get() as { c: number };
+      this.audit.log("unknown_session", {
+        op: "sendMessage",
+        conversation_id: input.conversation_id,
+        pid: process.pid,
+        db_path: this.paths.dbPath,
+        known_sessions: countRow.c,
+      });
       throw new BusError(
         "UNKNOWN_SESSION",
         `Caller conversation_id '${input.conversation_id}' is not registered in sessions.`,
@@ -818,6 +826,14 @@ export class MessageBus {
   ackMessages(input: AckInput): AckResult {
     const session = this.getSession(input.conversation_id);
     if (!session) {
+      const countRow = this.db.prepare("SELECT COUNT(*) AS c FROM sessions").get() as { c: number };
+      this.audit.log("unknown_session", {
+        op: "ackMessages",
+        conversation_id: input.conversation_id,
+        pid: process.pid,
+        db_path: this.paths.dbPath,
+        known_sessions: countRow.c,
+      });
       throw new BusError(
         "UNKNOWN_SESSION",
         `Caller conversation_id '${input.conversation_id}' is not registered.`,

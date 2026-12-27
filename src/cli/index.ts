@@ -72,7 +72,7 @@ Commands:
   approve <MSG-ID> [--by <name>]      Approve a held_owner message & reset thread hop_count
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
-  install [--target <dir>] [--copy]   Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger
+  install [--target <dir>] [--symlink] Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger (copies by default so UI logo assets resolve cleanly)
 
 Global Options:
   --data-dir <path>                   Override canonical data directory (or set AGY_MESSENGER_HOME)
@@ -161,34 +161,25 @@ function runInstall(flags: Record<string, string | boolean>, asJson: boolean): v
   const targetDir = targetFlag
     ? resolve(expandTilde(targetFlag))
     : join(homedir(), ".gemini", "config", "plugins", "agy-messenger");
-  const useCopy = Boolean(flags.copy);
+  const useSymlink = Boolean(flags.symlink) && !Boolean(flags.copy);
 
   mkdirSync(dirname(targetDir), { recursive: true });
 
-  if (existsSync(targetDir)) {
-    const stat = lstatSync(targetDir);
-    if (stat.isSymbolicLink() || useCopy) {
-      rmSync(targetDir, { recursive: true, force: true });
-    } else {
-      rmSync(targetDir, { recursive: true, force: true });
-    }
-  } else {
-    // Handle broken symlink case where existsSync is false but lstatSync succeeds
-    try {
-      lstatSync(targetDir);
-      rmSync(targetDir, { recursive: true, force: true });
-    } catch {
-      // Nothing exists at targetDir
-    }
+  // Remove any existing installation or broken symlink before writing
+  try {
+    lstatSync(targetDir);
+    rmSync(targetDir, { recursive: true, force: true });
+  } catch {
+    // Nothing exists at targetDir
   }
 
-  if (useCopy) {
-    cpSync(pluginSrc, targetDir, { recursive: true });
-  } else {
+  if (useSymlink) {
     symlinkSync(pluginSrc, targetDir, "dir");
+  } else {
+    cpSync(pluginSrc, targetDir, { recursive: true });
   }
 
-  const mode = useCopy ? "copied" : "symlinked";
+  const mode = useSymlink ? "symlinked" : "copied";
   if (asJson) {
     console.log(JSON.stringify({ mode, source: pluginSrc, target: targetDir }, null, 2));
   } else {

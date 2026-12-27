@@ -76,6 +76,7 @@ if (existsSync(testsSrcDir)) {
 // Assemble self-contained plugin bundle under dist/plugin/
 const pluginSrcDir = join(rootDir, "plugin");
 if (existsSync(pluginSrcDir)) {
+  rmSync(pluginDistDir, { recursive: true, force: true });
   cpSync(pluginSrcDir, pluginDistDir, { recursive: true, force: true });
   mkdirSync(pluginBinDir, { recursive: true });
   for (const binFile of ["mcp-server.mjs", "hook-session-start.mjs", "hook-pre-invocation.mjs", "cli.mjs"]) {

@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" fill="none">
+  <title>Inter-Project Messenger</title>
   <defs>
     <linearGradient id="bgGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1E293B"/>
@@ -19,24 +20,19 @@
     </linearGradient>
   </defs>
 
-  <!-- Rounded tile with ~10% outer margin for crisp display on both light & dark themes -->
-  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#bgGrad)" stroke="url(#accentCyan)" stroke-width="3.5"/>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#bgGrad)" stroke="url(#accentCyan)" stroke-width="4"/>
 
-  <!-- Left project node -->
-  <rect x="24" y="42" width="22" height="44" rx="8" fill="#0F172A" stroke="#38BDF8" stroke-width="3.5"/>
+  <rect x="24" y="42" width="22" height="44" rx="8" fill="#0F172A" stroke="#38BDF8" stroke-width="4"/>
   <circle cx="35" cy="56" r="3.5" fill="#38BDF8"/>
   <circle cx="35" cy="72" r="3.5" fill="#818CF8"/>
 
-  <!-- Right project node -->
-  <rect x="82" y="42" width="22" height="44" rx="8" fill="#0F172A" stroke="#A855F7" stroke-width="3.5"/>
+  <rect x="82" y="42" width="22" height="44" rx="8" fill="#0F172A" stroke="#A855F7" stroke-width="4"/>
   <circle cx="93" cy="56" r="3.5" fill="#818CF8"/>
   <circle cx="93" cy="72" r="3.5" fill="#C084FC"/>
 
-  <!-- Top message arrow: left -> right -->
   <path d="M51 54 H75" stroke="url(#arrowTop)" stroke-width="4.5" stroke-linecap="round"/>
   <path d="M68.5 47.5 L76.5 54 L68.5 60.5" stroke="#818CF8" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
 
-  <!-- Bottom message arrow: right -> left -->
   <path d="M77 74 H53" stroke="url(#arrowBot)" stroke-width="4.5" stroke-linecap="round"/>
   <path d="M59.5 67.5 L51.5 74 L59.5 80.5" stroke="#38BDF8" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
