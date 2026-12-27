@@ -279,15 +279,16 @@ agy-messenger/
 
 ---
 
-## 8. Open Design Decisions (Confirm With User Before Coding)
+## 8. Locked Design Decisions (Confirmed)
 
-1. **Implementation Stack:**
-   - **TypeScript / Node.js** (natural fit with official `@modelcontextprotocol/sdk` + `@modelcontextprotocol/ext-apps` for Phase 3 UI; fast hook startup with Node 22+ or bundled JS) **vs.**
-   - **Python (`uv` / `fastmcp`)** (fast prototyping, built-in `sqlite3`, slightly slower cold-start for hooks unless kept minimal with stdlib-only Python for the hook entrypoint).
-2. **MCP Transport:**
-   - **Stdio per session sharing SQLite WAL** (recommended for Phase 1 simplicity—zero port management) **vs.**
-   - **Single Streamable HTTP local daemon** (simplifies push coordination in Phase 2 since broker + MCP live in one process).
-3. **Default Delivery Mode:**
-   - Should `bus_send` default to `passive` (safe-by-default; explicit `push` opt-in) or `push` (when Phase 2 sidecar is running)?
-4. **Markdown Mirror Migration:**
-   - Should Phase 1 also include a one-time importer to index existing `suite-exchange/` memos into SQLite, or start clean while mirroring new messages going forward?
+1. **Implementation Stack:** **TypeScript + Node 26+** using built-in `node:sqlite` (`DatabaseSync`), `pnpm`, and `esbuild` single-file bundles (zero native addon compilation, ~55 ms hook cold start, unified toolchain across Phases 1–3).
+2. **MCP Transport:** **Stdio MCP server (`agy-messenger_bus`) sharing SQLite WAL** in Phase 1; Phase 2 sidecar shares the same SQLite WAL database directly.
+3. **Canonical Data & Config Directory:** Single user-owned directory `~/.config/agy-messenger/` (overridable via `AGY_MESSENGER_HOME` or `--data-dir`) shared across MCP server, hooks, owner CLI, and Phase 2 sidecar to prevent split-brain databases.
+4. **Caller Identity:** `SessionStart` (and `PreInvocation` fallback for pre-existing sessions) registers the session and injects a 1-line identity (`conversation_id`, `project`). Write/session MCP tools require `conversation_id`, and the server derives authoritative `from_project` from SQLite.
+5. **Multi-Session Routing:** Project-wide passive inbox tracked per session via `injection_receipts` until one session calls `bus_ack`; Phase 2 active push targets a single session (`explicit to_conversation_id` > matching `topic`/`role` > most-recently-seen).
+6. **Default Delivery Mode:** `delivery_mode="auto"`, resolving to `passive` globally unless a target project explicitly opts into `push` in `config.json`.
+7. **Passive Injection UX:** Hybrid inline + pointer (`<= 2 KB` per message, `<= 6 KB` batch inline; longer bodies point to `bus_read_thread`), plus compact `metadata.user_markdown` banner.
+8. **`NEEDS-OWNER` & `hop_count` Governance:** `hop_count` is server-computed (default `max_hops = 4`). Held messages (`NEEDS-OWNER` or `max_hops` exceeded) are **not** sent to the target model—`PreInvocation` renders a human-only `metadata.user_markdown` banner (empty `systemMessage`), and approval happens only via the owner CLI (`agy-messenger approve <MSG-ID>`) in Phases 1–2 or app-only (`visibility: ["app"]`) UI tool in Phase 3.
+9. **Content Policy (`policy.json`):** Hard-block before persistence supporting `max_body_bytes`, named regex patterns, literal substrings, restricted path prefixes, and optional project-pair route rules. Audit logs record rule ID/category only—never matched payloads.
+10. **Markdown Mirror:** Optional auto-mirror on `bus_send` (clean start; disabled until configured in `config.json`) using atomic `O_CREAT | O_EXCL` writes with YAML frontmatter; legacy memo importer deferred to a follow-up CLI command.
+11. **Phase 2 Busy/Missing Session Handling:** Queue + backoff retry when target is `RUN_STATE_RUNNING`; leave `pending` for passive pickup if no session is open unless `allow_spawn_conversation: true` is explicitly configured per project.

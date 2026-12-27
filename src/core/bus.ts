@@ -1,0 +1,1093 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { AuditLogger } from "./audit.js";
+import {
+  loadConfig,
+  resolveEffectiveDeliveryMode,
+  resolveProjectAlias,
+} from "./config.js";
+import { openBusDatabase, withImmediateTransaction } from "./db.js";
+import { writeAppendOnlyMarkdown } from "./mirror.js";
+import { ensureMessengerDirs, getMessengerPaths, type MessengerPaths } from "./paths.js";
+import { evaluatePolicy, loadPolicy } from "./policy.js";
+import type {
+  AppConfig,
+  DeliveryMode,
+  DeliveryRecord,
+  DeliveryState,
+  MessageRecord,
+  MessageStatus,
+  MessageWithDelivery,
+  PolicyViolation,
+  SessionRecord,
+  ThreadRecord,
+} from "./types.js";
+
+export class BusError extends Error {
+  readonly code: string;
+  readonly details?: unknown;
+
+  constructor(code: string, message: string, details?: unknown) {
+    super(message);
+    this.name = "BusError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export interface RegisterSessionInput {
+  conversation_id: string;
+  workspace_paths: string[];
+  cwd?: string;
+  model_name?: string | null;
+}
+
+export interface UpdateSessionInput {
+  conversation_id: string;
+  role?: string | null;
+  topics?: string[];
+  accept_incoming?: boolean;
+}
+
+export interface SendMessageInput {
+  conversation_id: string;
+  to_project: string;
+  topic: string;
+  body: string;
+  status?: MessageStatus;
+  thread_id?: string;
+  ref_id?: string;
+  to_conversation_id?: string;
+  to_role?: string;
+  delivery_mode?: DeliveryMode;
+}
+
+export interface SendMessageResult {
+  message: MessageRecord;
+  delivery: DeliveryRecord;
+  mirror_path: string | null;
+}
+
+export interface InboxQuery {
+  project?: string;
+  conversation_id?: string;
+  status?: MessageStatus;
+  topic?: string;
+  unread_only?: boolean;
+  include_held?: boolean;
+  /** Only true for human owner CLI / app-only UI; agents must never see held bodies */
+  include_held_bodies?: boolean;
+  limit?: number;
+}
+
+export interface InboxResult {
+  project: string;
+  messages: MessageWithDelivery[];
+  held_count: number;
+  held_summaries: Array<{
+    id: string;
+    thread_id: string;
+    from_project: string;
+    to_project: string;
+    topic: string;
+    status: MessageStatus;
+    hold_reason: string | null;
+    created_at: string;
+  }>;
+}
+
+export interface ReadThreadOptions {
+  thread_or_msg_id: string;
+  caller_conversation_id?: string;
+  /** Only true for human owner CLI / app-only UI */
+  is_owner?: boolean;
+}
+
+export interface ReadThreadResult {
+  thread: ThreadRecord;
+  messages: Array<
+    MessageWithDelivery & {
+      redacted_held?: boolean;
+    }
+  >;
+}
+
+export interface AckInput {
+  conversation_id: string;
+  message_ids: string[];
+  note?: string;
+}
+
+export interface AckResult {
+  acked_ids: string[];
+  already_acked_ids: string[];
+  not_found_ids: string[];
+  held_ids: string[];
+}
+
+export interface PreInvocationCheckResult {
+  session: SessionRecord;
+  needs_identity_injection: boolean;
+  deliverable_messages: MessageWithDelivery[];
+  held_messages: Array<{
+    id: string;
+    thread_id: string;
+    from_project: string;
+    to_project: string;
+    topic: string;
+    status: MessageStatus;
+    hold_reason: string | null;
+    created_at: string;
+  }>;
+}
+
+export interface ApproveOwnerGateResult {
+  message: MessageRecord;
+  delivery: DeliveryRecord;
+  thread: ThreadRecord;
+}
+
+export interface ExportMarkdownInput {
+  thread_id?: string;
+  since?: string;
+  until?: string;
+  output_dir?: string;
+  channel?: string;
+  /** Only true for owner CLI; agents cannot export held_owner payloads */
+  is_owner?: boolean;
+}
+
+export interface ExportMarkdownResult {
+  exported_count: number;
+  files: Array<{ message_id: string; file_path: string }>;
+}
+
+interface SessionRow {
+  conversation_id: string;
+  project_alias: string;
+  workspace_paths_json: string;
+  cwd: string;
+  model_name: string | null;
+  role: string | null;
+  topics_json: string;
+  accept_incoming: number;
+  identity_injected_at: string | null;
+  started_at: string;
+  last_seen_at: string;
+}
+
+interface JoinedMessageRow {
+  m_seq: number;
+  m_id: string;
+  m_thread_id: string;
+  m_ref_id: string | null;
+  m_from_project: string;
+  m_from_conversation_id: string;
+  m_to_project: string;
+  m_to_conversation_id: string | null;
+  m_to_role: string | null;
+  m_topic: string;
+  m_status: MessageStatus;
+  m_body: string;
+  m_hop_count: number;
+  m_created_at: string;
+  d_id: string;
+  d_message_id: string;
+  d_to_project: string;
+  d_target_conversation_id: string | null;
+  d_to_role: string | null;
+  d_requested_mode: DeliveryMode;
+  d_effective_mode: "passive" | "push";
+  d_state: DeliveryState;
+  d_hold_reason: string | null;
+  d_idempotency_key: string;
+  d_attempts: number;
+  d_next_attempt_at: string | null;
+  d_dispatched_at: string | null;
+  d_acked_at: string | null;
+  d_acked_by_conversation_id: string | null;
+  d_ack_note: string | null;
+  d_approved_at: string | null;
+  d_approved_by: string | null;
+  d_last_error: string | null;
+  d_created_at: string;
+  d_updated_at: string;
+  mr_file_path: string | null;
+}
+
+const JOINED_SELECT = `
+  SELECT
+    m.seq AS m_seq,
+    m.id AS m_id,
+    m.thread_id AS m_thread_id,
+    m.ref_id AS m_ref_id,
+    m.from_project AS m_from_project,
+    m.from_conversation_id AS m_from_conversation_id,
+    m.to_project AS m_to_project,
+    m.to_conversation_id AS m_to_conversation_id,
+    m.to_role AS m_to_role,
+    m.topic AS m_topic,
+    m.status AS m_status,
+    m.body AS m_body,
+    m.hop_count AS m_hop_count,
+    m.created_at AS m_created_at,
+    d.id AS d_id,
+    d.message_id AS d_message_id,
+    d.to_project AS d_to_project,
+    d.target_conversation_id AS d_target_conversation_id,
+    d.to_role AS d_to_role,
+    d.requested_mode AS d_requested_mode,
+    d.effective_mode AS d_effective_mode,
+    d.state AS d_state,
+    d.hold_reason AS d_hold_reason,
+    d.idempotency_key AS d_idempotency_key,
+    d.attempts AS d_attempts,
+    d.next_attempt_at AS d_next_attempt_at,
+    d.dispatched_at AS d_dispatched_at,
+    d.acked_at AS d_acked_at,
+    d.acked_by_conversation_id AS d_acked_by_conversation_id,
+    d.ack_note AS d_ack_note,
+    d.approved_at AS d_approved_at,
+    d.approved_by AS d_approved_by,
+    d.last_error AS d_last_error,
+    d.created_at AS d_created_at,
+    d.updated_at AS d_updated_at,
+    mr.file_path AS mr_file_path
+  FROM messages m
+  JOIN deliveries d ON d.message_id = m.id
+  LEFT JOIN mirror_records mr ON mr.message_id = m.id
+`;
+
+function mapSessionRow(row: SessionRow): SessionRecord {
+  return {
+    conversation_id: row.conversation_id,
+    project_alias: row.project_alias,
+    workspace_paths: JSON.parse(row.workspace_paths_json) as string[],
+    cwd: row.cwd,
+    model_name: row.model_name,
+    role: row.role,
+    topics: JSON.parse(row.topics_json) as string[],
+    accept_incoming: row.accept_incoming !== 0,
+    identity_injected_at: row.identity_injected_at,
+    started_at: row.started_at,
+    last_seen_at: row.last_seen_at,
+  };
+}
+
+function mapJoinedRow(row: JoinedMessageRow): MessageWithDelivery {
+  return {
+    message: {
+      seq: row.m_seq,
+      id: row.m_id,
+      thread_id: row.m_thread_id,
+      ref_id: row.m_ref_id,
+      from_project: row.m_from_project,
+      from_conversation_id: row.m_from_conversation_id,
+      to_project: row.m_to_project,
+      to_conversation_id: row.m_to_conversation_id,
+      to_role: row.m_to_role,
+      topic: row.m_topic,
+      status: row.m_status,
+      body: row.m_body,
+      hop_count: row.m_hop_count,
+      created_at: row.m_created_at,
+    },
+    delivery: {
+      id: row.d_id,
+      message_id: row.d_message_id,
+      to_project: row.d_to_project,
+      target_conversation_id: row.d_target_conversation_id,
+      to_role: row.d_to_role,
+      requested_mode: row.d_requested_mode,
+      effective_mode: row.d_effective_mode,
+      state: row.d_state,
+      hold_reason: row.d_hold_reason,
+      idempotency_key: row.d_idempotency_key,
+      attempts: row.d_attempts,
+      next_attempt_at: row.d_next_attempt_at,
+      dispatched_at: row.d_dispatched_at,
+      acked_at: row.d_acked_at,
+      acked_by_conversation_id: row.d_acked_by_conversation_id,
+      ack_note: row.d_ack_note,
+      approved_at: row.d_approved_at,
+      approved_by: row.d_approved_by,
+      last_error: row.d_last_error,
+      created_at: row.d_created_at,
+      updated_at: row.d_updated_at,
+    },
+    mirror_path: row.mr_file_path,
+  };
+}
+
+export class MessageBus {
+  readonly paths: MessengerPaths;
+  readonly db: DatabaseSync;
+  readonly audit: AuditLogger;
+
+  constructor(explicitHomeDir?: string) {
+    this.paths = getMessengerPaths(explicitHomeDir);
+    ensureMessengerDirs(this.paths);
+    this.db = openBusDatabase(this.paths.dbPath);
+    this.audit = new AuditLogger(this.paths.auditLogPath);
+  }
+
+  getConfig(): AppConfig {
+    return loadConfig(this.paths.configPath);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  registerOrTouchSession(input: RegisterSessionInput): SessionRecord {
+    const config = this.getConfig();
+    const alias = resolveProjectAlias(input.workspace_paths, input.cwd, config);
+    const now = new Date().toISOString();
+    const pathsJson = JSON.stringify(input.workspace_paths ?? []);
+    const cwd = input.cwd ?? input.workspace_paths[0] ?? "";
+
+    return withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(input.conversation_id) as SessionRow | undefined;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE sessions
+             SET project_alias = ?, workspace_paths_json = ?, cwd = ?, model_name = COALESCE(?, model_name), last_seen_at = ?
+             WHERE conversation_id = ?`,
+          )
+          .run(alias, pathsJson, cwd, input.model_name ?? null, now, input.conversation_id);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO sessions (
+              conversation_id, project_alias, workspace_paths_json, cwd, model_name,
+              role, topics_json, accept_incoming, identity_injected_at, started_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, '[]', 1, NULL, ?, ?)`,
+          )
+          .run(input.conversation_id, alias, pathsJson, cwd, input.model_name ?? null, now, now);
+
+        this.audit.log("session_registered", {
+          conversation_id: input.conversation_id,
+          project_alias: alias,
+        });
+      }
+
+      const row = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(input.conversation_id) as unknown as SessionRow;
+      return mapSessionRow(row);
+    });
+  }
+
+  markIdentityInjected(conversationId: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE sessions SET identity_injected_at = COALESCE(identity_injected_at, ?) WHERE conversation_id = ?",
+      )
+      .run(now, conversationId);
+  }
+
+  getSession(conversationId: string): SessionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+      .get(conversationId) as SessionRow | undefined;
+    return row ? mapSessionRow(row) : null;
+  }
+
+  updateSessionRegistration(input: UpdateSessionInput): SessionRecord {
+    const now = new Date().toISOString();
+    return withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(input.conversation_id) as SessionRow | undefined;
+      if (!existing) {
+        throw new BusError(
+          "SESSION_NOT_FOUND",
+          `Session '${input.conversation_id}' is not registered. Sessions are auto-registered on SessionStart/PreInvocation.`,
+        );
+      }
+
+      const role = input.role !== undefined ? input.role : existing.role;
+      const topicsJson =
+        input.topics !== undefined ? JSON.stringify(input.topics) : existing.topics_json;
+      const acceptIncoming =
+        input.accept_incoming !== undefined
+          ? input.accept_incoming
+            ? 1
+            : 0
+          : existing.accept_incoming;
+
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET role = ?, topics_json = ?, accept_incoming = ?, last_seen_at = ?
+           WHERE conversation_id = ?`,
+        )
+        .run(role, topicsJson, acceptIncoming, now, input.conversation_id);
+
+      const updated = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(input.conversation_id) as unknown as SessionRow;
+      return mapSessionRow(updated);
+    });
+  }
+
+  listSessions(projectFilter?: string): SessionRecord[] {
+    const rows = projectFilter
+      ? (this.db
+          .prepare(
+            "SELECT * FROM sessions WHERE project_alias = ? ORDER BY last_seen_at DESC",
+          )
+          .all(projectFilter) as unknown as SessionRow[])
+      : (this.db
+          .prepare("SELECT * FROM sessions ORDER BY last_seen_at DESC")
+          .all() as unknown as SessionRow[]);
+    return rows.map(mapSessionRow);
+  }
+
+  sendMessage(input: SendMessageInput): SendMessageResult {
+    const config = this.getConfig();
+    const senderSession = this.getSession(input.conversation_id);
+    if (!senderSession) {
+      throw new BusError(
+        "UNKNOWN_SESSION",
+        `Caller conversation_id '${input.conversation_id}' is not registered in sessions.`,
+      );
+    }
+
+    const fromProject = senderSession.project_alias;
+    const toProject = input.to_project.trim();
+    const topic = input.topic.trim();
+    const body = input.body;
+    const status: MessageStatus = input.status ?? "OPEN";
+    const requestedMode: DeliveryMode = input.delivery_mode ?? "auto";
+
+    if (!toProject) {
+      throw new BusError("INVALID_INPUT", "to_project is required.");
+    }
+    if (!topic) {
+      throw new BusError("INVALID_INPUT", "topic is required.");
+    }
+    if (!body || body.trim().length === 0) {
+      throw new BusError("INVALID_INPUT", "body must not be empty.");
+    }
+
+    // 1. Synchronous fail-closed content-policy check BEFORE any persistence or mirror write
+    const loadedPolicy = loadPolicy(this.paths.policyPath);
+    const policyResult = evaluatePolicy(
+      { from_project: fromProject, to_project: toProject, topic, body },
+      loadedPolicy,
+    );
+    if (!policyResult.allowed) {
+      this.audit.log("policy_rejected", {
+        from_project: fromProject,
+        to_project: toProject,
+        from_conversation_id: input.conversation_id,
+        violations: policyResult.violations.map((v: PolicyViolation) => ({
+          rule_id: v.rule_id,
+          category: v.category,
+        })),
+      });
+      throw new BusError(
+        "POLICY_VIOLATION",
+        `Message blocked by content policy: ${policyResult.violations
+          .map((v) => `[${v.category}/${v.rule_id}] ${v.reason}`)
+          .join("; ")}`,
+        { violations: policyResult.violations },
+      );
+    }
+
+    const effectiveMode = resolveEffectiveDeliveryMode(
+      requestedMode,
+      toProject,
+      config,
+    );
+    const now = new Date().toISOString();
+
+    // 2. Persist thread + immutable message + delivery atomically
+    const persisted = withImmediateTransaction(this.db, () => {
+      let threadId = input.thread_id?.trim() || "";
+      let refId = input.ref_id?.trim() || null;
+
+      if (refId) {
+        const parentMsg = this.db
+          .prepare("SELECT id, thread_id FROM messages WHERE id = ?")
+          .get(refId) as { id: string; thread_id: string } | undefined;
+        if (!parentMsg) {
+          throw new BusError("REF_NOT_FOUND", `Referenced message '${refId}' does not exist.`);
+        }
+        if (threadId && threadId !== parentMsg.thread_id) {
+          throw new BusError(
+            "THREAD_MISMATCH",
+            `ref_id '${refId}' belongs to thread '${parentMsg.thread_id}', not '${threadId}'.`,
+          );
+        }
+        threadId = parentMsg.thread_id;
+      }
+
+      let hopCount = 0;
+      let maxHops = config.max_hops;
+
+      if (threadId) {
+        const existingThread = this.db
+          .prepare("SELECT * FROM threads WHERE thread_id = ?")
+          .get(threadId) as ThreadRecord | undefined;
+        if (existingThread) {
+          hopCount = existingThread.hop_count + 1;
+          maxHops = existingThread.max_hops;
+          this.db
+            .prepare("UPDATE threads SET hop_count = ?, updated_at = ? WHERE thread_id = ?")
+            .run(hopCount, now, threadId);
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO threads (thread_id, topic, created_by_project, hop_count, max_hops, created_at, updated_at)
+               VALUES (?, ?, ?, 0, ?, ?, ?)`,
+            )
+            .run(threadId, topic, fromProject, maxHops, now, now);
+        }
+      } else {
+        threadId = `THR-${randomUUID().slice(0, 8)}`;
+        this.db
+          .prepare(
+            `INSERT INTO threads (thread_id, topic, created_by_project, hop_count, max_hops, created_at, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?, ?)`,
+          )
+          .run(threadId, topic, fromProject, maxHops, now, now);
+      }
+
+      const nextSeqRow = this.db
+        .prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages")
+        .get() as { next_seq: number };
+      const seq = nextSeqRow.next_seq;
+      const msgId = `MSG-${String(seq).padStart(4, "0")}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO messages (
+            seq, id, thread_id, ref_id, from_project, from_conversation_id,
+            to_project, to_conversation_id, to_role, topic, status, body, hop_count, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          seq,
+          msgId,
+          threadId,
+          refId,
+          fromProject,
+          input.conversation_id,
+          toProject,
+          input.to_conversation_id ?? null,
+          input.to_role ?? null,
+          topic,
+          status,
+          body,
+          hopCount,
+          now,
+        );
+
+      // Governance check: NEEDS-OWNER or hop_count >= max_hops => held_owner
+      let deliveryState: DeliveryState = "pending";
+      let holdReason: string | null = null;
+      if (status === "NEEDS-OWNER") {
+        deliveryState = "held_owner";
+        holdReason = "NEEDS_OWNER_STATUS";
+      } else if (hopCount >= maxHops) {
+        deliveryState = "held_owner";
+        holdReason = "MAX_HOPS_EXCEEDED";
+      }
+
+      const deliveryId = `DLV-${randomUUID().slice(0, 8)}`;
+      const idempotencyKey = `${msgId}:${toProject}:${input.to_conversation_id ?? "*"}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO deliveries (
+            id, message_id, to_project, target_conversation_id, to_role,
+            requested_mode, effective_mode, state, hold_reason, idempotency_key,
+            attempts, next_attempt_at, dispatched_at, acked_at, acked_by_conversation_id,
+            ack_note, approved_at, approved_by, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+        )
+        .run(
+          deliveryId,
+          msgId,
+          toProject,
+          input.to_conversation_id ?? null,
+          input.to_role ?? null,
+          requestedMode,
+          effectiveMode,
+          deliveryState,
+          holdReason,
+          idempotencyKey,
+          now,
+          now,
+        );
+
+      // Touch sender session last_seen_at
+      this.db
+        .prepare("UPDATE sessions SET last_seen_at = ? WHERE conversation_id = ?")
+        .run(now, input.conversation_id);
+
+      const joined = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow;
+      return mapJoinedRow(joined);
+    });
+
+    // 3. Optional append-only Markdown mirror
+    let mirrorPath: string | null = null;
+    if (config.mirror.enabled && config.mirror.root_dir) {
+      mirrorPath = writeAppendOnlyMarkdown(persisted.message, config);
+      this.db
+        .prepare(
+          "INSERT INTO mirror_records (message_id, file_path, mirrored_at) VALUES (?, ?, ?)",
+        )
+        .run(persisted.message.id, mirrorPath, new Date().toISOString());
+    }
+
+    this.audit.log("message_sent", {
+      message_id: persisted.message.id,
+      thread_id: persisted.message.thread_id,
+      from_project: fromProject,
+      to_project: toProject,
+      status,
+      hop_count: persisted.message.hop_count,
+      effective_mode: effectiveMode,
+      delivery_state: persisted.delivery.state,
+      hold_reason: persisted.delivery.hold_reason,
+      mirrored: Boolean(mirrorPath),
+    });
+
+    return {
+      message: persisted.message,
+      delivery: persisted.delivery,
+      mirror_path: mirrorPath,
+    };
+  }
+
+  getInbox(query: InboxQuery): InboxResult {
+    let project = query.project?.trim() ?? "";
+    let sessionRole: string | null = null;
+    if (!project && query.conversation_id) {
+      const session = this.getSession(query.conversation_id);
+      if (!session) {
+        throw new BusError(
+          "UNKNOWN_SESSION",
+          `Session '${query.conversation_id}' is not registered.`,
+        );
+      }
+      project = session.project_alias;
+      sessionRole = session.role;
+    } else if (query.conversation_id) {
+      sessionRole = this.getSession(query.conversation_id)?.role ?? null;
+    }
+
+    if (!project && !query.include_held_bodies) {
+      throw new BusError(
+        "INVALID_INPUT",
+        "Either 'project' or a registered 'conversation_id' must be provided.",
+      );
+    }
+
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (project) {
+      conditions.push("d.to_project = ?");
+      params.push(project);
+    }
+    if (query.status) {
+      conditions.push("m.status = ?");
+      params.push(query.status);
+    }
+    if (query.topic) {
+      conditions.push("m.topic = ?");
+      params.push(query.topic);
+    }
+    if (query.unread_only !== false) {
+      conditions.push("d.state != 'acked'");
+    }
+    if (query.conversation_id && !query.include_held_bodies) {
+      conditions.push(
+        "(d.target_conversation_id IS NULL OR d.target_conversation_id = ?)",
+      );
+      params.push(query.conversation_id);
+      if (sessionRole) {
+        conditions.push("(d.to_role IS NULL OR d.to_role = ?)");
+        params.push(sessionRole);
+      } else {
+        conditions.push("d.to_role IS NULL");
+      }
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const limit = Math.min(Math.max(query.limit ?? 50, 1), 200);
+    const rows = this.db
+      .prepare(`${JOINED_SELECT} ${whereClause} ORDER BY m.seq DESC LIMIT ?`)
+      .all(...params, limit) as unknown as JoinedMessageRow[];
+
+    const mapped = rows.map(mapJoinedRow);
+    const heldRows = mapped.filter((item) => item.delivery.state === "held_owner");
+    const nonHeldRows = mapped.filter((item) => item.delivery.state !== "held_owner");
+
+    const messages = query.include_held_bodies ? mapped : nonHeldRows;
+
+    return {
+      project: project || "*",
+      messages,
+      held_count: heldRows.length,
+      held_summaries:
+        query.include_held || query.include_held_bodies
+          ? heldRows.map((h) => ({
+              id: h.message.id,
+              thread_id: h.message.thread_id,
+              from_project: h.message.from_project,
+              to_project: h.message.to_project,
+              topic: h.message.topic,
+              status: h.message.status,
+              hold_reason: h.delivery.hold_reason,
+              created_at: h.message.created_at,
+            }))
+          : [],
+    };
+  }
+
+  readThread(options: ReadThreadOptions): ReadThreadResult {
+    let threadId = options.thread_or_msg_id.trim();
+    const byMsg = this.db
+      .prepare("SELECT thread_id FROM messages WHERE id = ?")
+      .get(threadId) as { thread_id: string } | undefined;
+    if (byMsg) {
+      threadId = byMsg.thread_id;
+    }
+
+    const thread = this.db
+      .prepare("SELECT * FROM threads WHERE thread_id = ?")
+      .get(threadId) as ThreadRecord | undefined;
+    if (!thread) {
+      throw new BusError(
+        "THREAD_NOT_FOUND",
+        `No thread or message found for '${options.thread_or_msg_id}'.`,
+      );
+    }
+
+    const rows = this.db
+      .prepare(`${JOINED_SELECT} WHERE m.thread_id = ? ORDER BY m.seq ASC`)
+      .all(threadId) as unknown as JoinedMessageRow[];
+
+    const messages = rows.map((r) => {
+      const item = mapJoinedRow(r);
+      const isSender =
+        options.caller_conversation_id !== undefined &&
+        item.message.from_conversation_id === options.caller_conversation_id;
+      if (item.delivery.state === "held_owner" && !options.is_owner && !isSender) {
+        return {
+          ...item,
+          message: {
+            ...item.message,
+            body: `[HELD: awaiting human owner approval (${item.delivery.hold_reason ?? "NEEDS-OWNER"})]`,
+          },
+          redacted_held: true,
+        };
+      }
+      return item;
+    });
+
+    return { thread, messages };
+  }
+
+  ackMessages(input: AckInput): AckResult {
+    const session = this.getSession(input.conversation_id);
+    if (!session) {
+      throw new BusError(
+        "UNKNOWN_SESSION",
+        `Caller conversation_id '${input.conversation_id}' is not registered.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const acked_ids: string[] = [];
+    const already_acked_ids: string[] = [];
+    const not_found_ids: string[] = [];
+    const held_ids: string[] = [];
+
+    withImmediateTransaction(this.db, () => {
+      for (const msgId of input.message_ids) {
+        const delivery = this.db
+          .prepare("SELECT message_id, state FROM deliveries WHERE message_id = ?")
+          .get(msgId) as { message_id: string; state: DeliveryState } | undefined;
+        if (!delivery) {
+          not_found_ids.push(msgId);
+          continue;
+        }
+        if (delivery.state === "held_owner") {
+          held_ids.push(msgId);
+          continue;
+        }
+        if (delivery.state === "acked") {
+          already_acked_ids.push(msgId);
+          continue;
+        }
+        this.db
+          .prepare(
+            `UPDATE deliveries
+             SET state = 'acked', acked_at = ?, acked_by_conversation_id = ?, ack_note = ?, updated_at = ?
+             WHERE message_id = ?`,
+          )
+          .run(now, input.conversation_id, input.note ?? null, now, msgId);
+        acked_ids.push(msgId);
+      }
+    });
+
+    if (acked_ids.length > 0) {
+      this.audit.log("messages_acked", {
+        conversation_id: input.conversation_id,
+        project_alias: session.project_alias,
+        message_ids: acked_ids,
+      });
+    }
+
+    return { acked_ids, already_acked_ids, not_found_ids, held_ids };
+  }
+
+  /**
+   * Used by PreInvocation (invocationNum === 0) and SessionStart.
+   * Atomically fetches uninjected deliverable messages + held banners for this
+   * session and records injection_receipts so each message is injected at most once.
+   */
+  collectForHookInjection(
+    conversationId: string,
+    workspacePaths: string[],
+    cwd?: string,
+    modelName?: string | null,
+  ): PreInvocationCheckResult {
+    const session = this.registerOrTouchSession({
+      conversation_id: conversationId,
+      workspace_paths: workspacePaths,
+      cwd,
+      model_name: modelName,
+    });
+
+    const now = new Date().toISOString();
+    const needsIdentity = session.identity_injected_at === null;
+
+    const { deliverable, held } = withImmediateTransaction(this.db, () => {
+      if (needsIdentity) {
+        this.db
+          .prepare(
+            "UPDATE sessions SET identity_injected_at = ? WHERE conversation_id = ?",
+          )
+          .run(now, conversationId);
+      }
+
+      if (!session.accept_incoming) {
+        return { deliverable: [] as MessageWithDelivery[], held: [] as JoinedMessageRow[] };
+      }
+
+      const roleCondition = session.role
+        ? "(d.to_role IS NULL OR d.to_role = ?)"
+        : "d.to_role IS NULL";
+      const deliverableParams: string[] = [
+        session.project_alias,
+        conversationId,
+        conversationId,
+        conversationId,
+      ];
+      if (session.role) {
+        deliverableParams.push(session.role);
+      }
+
+      const deliverableRows = this.db
+        .prepare(
+          `${JOINED_SELECT}
+           WHERE d.to_project = ?
+             AND d.state IN ('pending', 'dispatched')
+             AND (d.target_conversation_id IS NULL OR d.target_conversation_id = ?)
+             AND m.from_conversation_id != ?
+             AND NOT EXISTS (
+               SELECT 1 FROM injection_receipts ir
+               WHERE ir.message_id = m.id
+                 AND ir.conversation_id = ?
+                 AND ir.kind = 'message'
+             )
+             AND ${roleCondition}
+           ORDER BY m.seq ASC`,
+        )
+        .all(...deliverableParams) as unknown as JoinedMessageRow[];
+
+      const insertReceipt = this.db.prepare(
+        `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
+         VALUES (?, ?, ?, ?)`,
+      );
+
+      for (const row of deliverableRows) {
+        insertReceipt.run(row.m_id, conversationId, "message", now);
+      }
+
+      const heldRows = this.db
+        .prepare(
+          `${JOINED_SELECT}
+           WHERE d.to_project = ?
+             AND d.state = 'held_owner'
+             AND NOT EXISTS (
+               SELECT 1 FROM injection_receipts ir
+               WHERE ir.message_id = m.id
+                 AND ir.conversation_id = ?
+                 AND ir.kind = 'held_banner'
+             )
+           ORDER BY m.seq ASC`,
+        )
+        .all(session.project_alias, conversationId) as unknown as JoinedMessageRow[];
+
+      for (const row of heldRows) {
+        insertReceipt.run(row.m_id, conversationId, "held_banner", now);
+      }
+
+      return {
+        deliverable: deliverableRows.map(mapJoinedRow),
+        held: heldRows,
+      };
+    });
+
+    if (deliverable.length > 0 || held.length > 0) {
+      this.audit.log("hook_injected", {
+        conversation_id: conversationId,
+        project_alias: session.project_alias,
+        message_ids: deliverable.map((d) => d.message.id),
+        held_banner_ids: held.map((h) => h.m_id),
+      });
+    }
+
+    return {
+      session: {
+        ...session,
+        identity_injected_at: session.identity_injected_at ?? now,
+      },
+      needs_identity_injection: needsIdentity,
+      deliverable_messages: deliverable,
+      held_messages: held.map((h) => ({
+        id: h.m_id,
+        thread_id: h.m_thread_id,
+        from_project: h.m_from_project,
+        to_project: h.m_to_project,
+        topic: h.m_topic,
+        status: h.m_status,
+        hold_reason: h.d_hold_reason,
+        created_at: h.m_created_at,
+      })),
+    };
+  }
+
+  /**
+   * OWNER-ONLY: Releases a held_owner delivery back to pending and resets thread hop_count to 0.
+   * Never expose this to model-visible MCP tools.
+   */
+  approveOwnerGate(msgId: string, approvedBy = "owner-cli"): ApproveOwnerGateResult {
+    const now = new Date().toISOString();
+    const result = withImmediateTransaction(this.db, () => {
+      const joined = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow | undefined;
+      if (!joined) {
+        throw new BusError("MESSAGE_NOT_FOUND", `Message '${msgId}' not found.`);
+      }
+      if (joined.d_state !== "held_owner") {
+        throw new BusError(
+          "NOT_HELD",
+          `Message '${msgId}' is in state '${joined.d_state}', not 'held_owner'.`,
+        );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'pending', hold_reason = NULL, approved_at = ?, approved_by = ?, updated_at = ?
+           WHERE message_id = ?`,
+        )
+        .run(now, approvedBy, now, msgId);
+
+      // Reset thread hop_count to 0 upon human approval
+      this.db
+        .prepare("UPDATE threads SET hop_count = 0, updated_at = ? WHERE thread_id = ?")
+        .run(now, joined.m_thread_id);
+
+      const updatedJoined = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow;
+      const updatedThread = this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(joined.m_thread_id) as unknown as ThreadRecord;
+
+      const mapped = mapJoinedRow(updatedJoined);
+      return {
+        message: mapped.message,
+        delivery: mapped.delivery,
+        thread: updatedThread,
+      };
+    });
+
+    this.audit.log("owner_gate_approved", {
+      message_id: msgId,
+      thread_id: result.thread.thread_id,
+      approved_by: approvedBy,
+    });
+
+    return result;
+  }
+
+  exportMarkdown(input: ExportMarkdownInput): ExportMarkdownResult {
+    const config = this.getConfig();
+    const rootDir = input.output_dir ?? config.mirror.root_dir;
+    if (!rootDir) {
+      throw new BusError(
+        "MIRROR_NOT_CONFIGURED",
+        "No output_dir provided and mirror.root_dir is not set in config.json.",
+      );
+    }
+
+    const conditions: string[] = [];
+    const params: string[] = [];
+    if (!input.is_owner) {
+      conditions.push("d.state != 'held_owner'");
+    }
+    if (input.thread_id) {
+      conditions.push("m.thread_id = ?");
+      params.push(input.thread_id);
+    }
+    if (input.since) {
+      conditions.push("m.created_at >= ?");
+      params.push(input.since);
+    }
+    if (input.until) {
+      conditions.push("m.created_at <= ?");
+      params.push(input.until);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`${JOINED_SELECT} ${where} ORDER BY m.seq ASC`)
+      .all(...params) as unknown as JoinedMessageRow[];
+
+    const files: Array<{ message_id: string; file_path: string }> = [];
+    for (const row of rows) {
+      const mapped = mapJoinedRow(row);
+      const filePath = writeAppendOnlyMarkdown(mapped.message, config, {
+        rootDir,
+        channel: input.channel,
+      });
+      files.push({ message_id: mapped.message.id, file_path: filePath });
+    }
+
+    this.audit.log("markdown_exported", {
+      exported_count: files.length,
+      thread_id: input.thread_id ?? null,
+    });
+
+    return { exported_count: files.length, files };
+  }
+}

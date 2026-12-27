@@ -1,0 +1,186 @@
+import { DatabaseSync } from "node:sqlite";
+
+export interface Migration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: "initial_schema",
+    sql: `
+      CREATE TABLE IF NOT EXISTS sessions (
+        conversation_id TEXT PRIMARY KEY,
+        project_alias TEXT NOT NULL,
+        workspace_paths_json TEXT NOT NULL DEFAULT '[]',
+        cwd TEXT NOT NULL DEFAULT '',
+        model_name TEXT,
+        role TEXT,
+        topics_json TEXT NOT NULL DEFAULT '[]',
+        accept_incoming INTEGER NOT NULL DEFAULT 1,
+        identity_injected_at TEXT,
+        started_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_project_last_seen
+        ON sessions (project_alias, last_seen_at DESC);
+
+      CREATE TABLE IF NOT EXISTS threads (
+        thread_id TEXT PRIMARY KEY,
+        topic TEXT NOT NULL,
+        created_by_project TEXT NOT NULL,
+        hop_count INTEGER NOT NULL DEFAULT 0,
+        max_hops INTEGER NOT NULL DEFAULT 4,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        seq INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+        ref_id TEXT,
+        from_project TEXT NOT NULL,
+        from_conversation_id TEXT NOT NULL,
+        to_project TEXT NOT NULL,
+        to_conversation_id TEXT,
+        to_role TEXT,
+        topic TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('OPEN', 'PROPOSED', 'AGREED', 'NEEDS-OWNER', 'CLOSED')),
+        body TEXT NOT NULL,
+        hop_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_messages_thread_seq
+        ON messages (thread_id, seq ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_messages_to_project_seq
+        ON messages (to_project, seq DESC);
+
+      -- Enforce append-only immutability at the database level
+      CREATE TRIGGER IF NOT EXISTS trg_messages_immutable_update
+        BEFORE UPDATE ON messages
+      BEGIN
+        SELECT RAISE(ABORT, 'messages table is immutable; append a reply referencing ref_id instead');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_immutable_delete
+        BEFORE DELETE ON messages
+      BEGIN
+        SELECT RAISE(ABORT, 'messages table is append-only; rows cannot be deleted');
+      END;
+
+      CREATE TABLE IF NOT EXISTS deliveries (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL UNIQUE REFERENCES messages(id),
+        to_project TEXT NOT NULL,
+        target_conversation_id TEXT,
+        to_role TEXT,
+        requested_mode TEXT NOT NULL CHECK (requested_mode IN ('auto', 'passive', 'push')),
+        effective_mode TEXT NOT NULL CHECK (effective_mode IN ('passive', 'push')),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'held_owner', 'dispatched', 'acked', 'failed')),
+        hold_reason TEXT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
+        dispatched_at TEXT,
+        acked_at TEXT,
+        acked_by_conversation_id TEXT,
+        ack_note TEXT,
+        approved_at TEXT,
+        approved_by TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_deliveries_project_state
+        ON deliveries (to_project, state, created_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_deliveries_push_queue
+        ON deliveries (effective_mode, state, next_attempt_at);
+
+      CREATE TABLE IF NOT EXISTS injection_receipts (
+        message_id TEXT NOT NULL REFERENCES messages(id),
+        conversation_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('message', 'held_banner')),
+        injected_at TEXT NOT NULL,
+        PRIMARY KEY (message_id, conversation_id, kind)
+      );
+
+      CREATE TABLE IF NOT EXISTS mirror_records (
+        message_id TEXT PRIMARY KEY REFERENCES messages(id),
+        file_path TEXT NOT NULL,
+        mirrored_at TEXT NOT NULL
+      );
+    `,
+  },
+];
+
+export function openBusDatabase(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath);
+  // Configure concurrency & durability pragmas before any writes
+  db.exec("PRAGMA busy_timeout = 5000;");
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA synchronous = NORMAL;");
+  db.exec("PRAGMA foreign_keys = ON;");
+  runMigrations(db);
+  return db;
+}
+
+export function runMigrations(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  const appliedRows = db
+    .prepare("SELECT version FROM schema_migrations")
+    .all() as Array<{ version: number }>;
+  const applied = new Set(appliedRows.map((r) => r.version));
+
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.version)) {
+      continue;
+    }
+    withImmediateTransaction(db, () => {
+      // Re-check inside lock for concurrent cold-starts
+      const exists = db
+        .prepare("SELECT 1 AS found FROM schema_migrations WHERE version = ?")
+        .get(migration.version) as { found: number } | undefined;
+      if (exists) {
+        return;
+      }
+      db.exec(migration.sql);
+      db.prepare(
+        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+      ).run(migration.version, migration.name, new Date().toISOString());
+    });
+  }
+}
+
+export function withImmediateTransaction<T>(
+  db: DatabaseSync,
+  fn: () => T,
+): T {
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    const result = fn();
+    db.exec("COMMIT;");
+    return result;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // Ignore rollback errors if transaction was already closed
+    }
+    throw err;
+  }
+}

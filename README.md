@@ -10,23 +10,60 @@ Coordinating work across multiple independent repositories (each with its own An
 - Cross-workspace file access adds friction against per-workspace sandboxes.
 
 `agy-inter-project-messenger` replaces ad-hoc file-drop coordination with a **global Antigravity plugin** combining:
-1. **Shared Local MCP Message Bus** (SQLite WAL + optional append-only Markdown audit mirror)
+1. **Shared Local MCP Message Bus** (Node 26 built-in `node:sqlite` WAL + optional append-only Markdown audit mirror)
 2. **Lifecycle Hooks (`SessionStart` / `PreInvocation`)** for automatic session registration and zero-friction passive inbox injection
-3. **Background Sidecar Push Router** (`agentapi` + `ConversationService`) for opt-in active wake-up of target project sessions with loop and governance guardrails
-4. **Optional MCP App UI** (`global` sidebar / `aux_pane`) for a unified cross-project inbox and one-click approval control plane
+3. **Owner CLI (`agy-messenger`)** for inspecting held messages and releasing `NEEDS-OWNER` / `MAX_HOPS` gates
+4. **Phase 2 (Planned): Background Sidecar Push Router** (`agentapi` + `ConversationService`) for opt-in active wake-up of idle target sessions
+5. **Phase 3 (Planned): MCP App UI** (`global` sidebar / `aux_pane`) for a unified cross-project inbox and one-click approval control plane
 
 ## Repository Layout
 
 ```text
 agy-inter-project-messenger/
-├── README.md
 ├── GEMINI.md                        # Standing project rules & invariants for Antigravity sessions
-└── docs/
-    └── SCOPE_AND_REQUIREMENTS.md    # Full project scope, architecture, platform contracts & phased roadmap
+├── docs/
+│   └── SCOPE_AND_REQUIREMENTS.md    # Full project scope, architecture, locked decisions & roadmap
+├── src/
+│   ├── core/                        # SQLite WAL bus, config, fail-closed policy engine, mirror, audit
+│   ├── mcp/                         # Stdio MCP server (7 model tools; no model-visible approve tool)
+│   ├── hooks/                       # Fast bundled SessionStart & PreInvocation lifecycle hooks
+│   └── cli/                         # Human owner CLI (init, status, inbox, read, approve, install)
+├── plugin/                          # Global Antigravity plugin manifests, rules & skill
+│   ├── plugin.json
+│   ├── mcp_config.json
+│   ├── hooks.json
+│   ├── rules/AGENTS.md
+│   └── skills/agy-messenger/SKILL.md
+├── scripts/build.mjs                # esbuild bundler + dist/plugin/ bundle assembler
+└── tests/                           # Unit, policy, hook, MCP Stdio & WAL concurrency test suites
 ```
 
-## Getting Started (For the Next Antigravity Session)
+## Quick Start (Phase 1)
 
-1. Read [docs/SCOPE_AND_REQUIREMENTS.md](docs/SCOPE_AND_REQUIREMENTS.md) end-to-end.
-2. Confirm the **Open Design Decisions** in Section 8 with the user (runtime stack, transport, sidecar delivery defaults, Markdown mirror path).
-3. Start with **Phase 1** (Core SQLite Bus + MCP Server + `SessionStart`/`PreInvocation` hooks + policy filter + tests) before adding Phase 2 (active push sidecar) and Phase 3 (MCP App sidebar UI).
+Requires **Node.js >= 22.5** (built-in `node:sqlite`) and **pnpm**.
+
+```bash
+# 1. Install dependencies, typecheck, build, and run tests
+pnpm install
+pnpm run typecheck
+pnpm test
+
+# 2. Initialize ~/.config/agy-messenger/ (config.json, policy.json, bus.sqlite)
+node dist/cli.mjs init
+
+# 3. Install (symlink) the built plugin into ~/.gemini/config/plugins/agy-messenger/
+pnpm run install:plugin
+```
+
+Edit `~/.config/agy-messenger/config.json` to map your local repository paths to short project aliases (and optionally enable append-only Markdown mirroring), and `~/.config/agy-messenger/policy.json` to add any machine-local content-policy rules.
+
+### Owner CLI Commands
+
+```bash
+node dist/cli.mjs status               # Sessions, unread count, and held NEEDS-OWNER items
+node dist/cli.mjs sessions             # Active Antigravity sessions across projects
+node dist/cli.mjs inbox                # Full owner inbox (including held messages)
+node dist/cli.mjs read MSG-0001        # Unredacted full thread view
+node dist/cli.mjs approve MSG-0001     # Release held message & reset thread hop_count to 0
+node dist/cli.mjs export --output DIR  # Append-only Markdown export
+```

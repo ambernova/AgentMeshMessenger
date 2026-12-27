@@ -1,0 +1,11 @@
+{
+  "name": "agy-messenger",
+  "displayName": "Inter-Project Messenger",
+  "description": "Local-first inter-project message bus for coordinating Antigravity sessions across separate repositories with lifecycle hooks and governance gates.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Check my inter-project inbox and summarize any pending threads",
+    "List all active Antigravity sessions across my projects",
+    "Send a structured handoff memo to another project session"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "agy-inter-project-messenger",
+  "version": "0.1.0",
+  "description": "Local-first inter-project messaging plugin for Google Antigravity",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "agy-messenger": "./dist/cli.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm run build && node --test dist/tests/*.test.mjs",
+    "install:plugin": "pnpm run build && node dist/cli.mjs install"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.2"
+  }
+}
