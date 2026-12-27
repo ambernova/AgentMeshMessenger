@@ -394,13 +394,18 @@ export function createMessengerMcpServer(
     {
       title: "Inter-Project Inbox",
       description:
-        "Open the interactive Inter-Project Messenger Inbox UI in the side pane or global sidebar.",
+        "Open the interactive Inter-Project Messenger Inbox UI in the side pane or global sidebar, optionally scoped to messages from and to a specific project.",
       inputSchema: {
         project: z
           .string()
           .min(1)
           .optional()
-          .describe("Optional initial project alias filter."),
+          .describe("Optional initial project alias filter (shows threads from and to this project)."),
+        conversation_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional caller conversation_id to auto-resolve the current project alias when project is omitted."),
         tab: z
           .enum(["inbox", "approvals", "sessions", "audit"])
           .optional()
@@ -416,14 +421,21 @@ export function createMessengerMcpServer(
     async (args) => {
       try {
         const summary = withBus((bus) => {
-          const threads = bus.listThreadSummaries(50);
-          const sessions = bus.listSessions();
+          let resolvedProject = args.project?.trim() || "";
+          if (!resolvedProject && args.conversation_id) {
+            resolvedProject = bus.getSession(args.conversation_id)?.project_alias ?? "";
+          }
+          const allThreads = bus.listThreadSummaries(100);
+          const threads = resolvedProject
+            ? allThreads.filter((t) => t.participants.includes(resolvedProject))
+            : allThreads;
+          const sessions = bus.listSessions(resolvedProject || undefined);
           const unreadCount = threads.reduce((acc, t) => acc + t.unread_count, 0);
           const heldCount = threads.reduce((acc, t) => acc + t.held_count, 0);
           return {
             opened: true,
-            project: args.project ?? "ALL",
-            tab: args.tab ?? (heldCount > 0 ? "approvals" : "inbox"),
+            project: resolvedProject || "ALL",
+            tab: args.tab ?? "inbox",
             thread_id: args.thread_id ?? null,
             counts: {
               threads: threads.length,

@@ -131,6 +131,27 @@ function esc(value: unknown): string {
     .replace(/'/g, "&#39;");
 }
 
+/** Lightweight safe Markdown formatter (always HTML-escapes first). */
+function renderMarkdownLite(raw: string): string {
+  const escaped = esc(raw);
+  // Extract fenced code blocks first so inline formatting does not alter them
+  const blocks: string[] = [];
+  let text = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code: string) => {
+    const idx = blocks.length;
+    blocks.push(`<pre class="md-pre"><code>${code.replace(/\n$/, "")}</code></pre>`);
+    return `\u0000BLOCK_${idx}\u0000`;
+  });
+
+  // Inline code
+  text = text.replace(/`([^`\n]+)`/g, '<code class="md-code">$1</code>');
+  // Bold (**text**)
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+
+  // Restore fenced code blocks
+  text = text.replace(/\u0000BLOCK_(\d+)\u0000/g, (_m, idx: string) => blocks[Number(idx)] ?? "");
+  return text;
+}
+
 function relTime(iso: string | null | undefined): string {
   if (!iso) return "-";
   const t = Date.parse(iso);
@@ -196,8 +217,13 @@ async function refreshAll(silent = false): Promise<void> {
     const snap = await callAppTool<SnapshotPayload>("app_get_inbox_snapshot", {});
     state.snapshot = snap;
 
-    if (!state.selectedThreadId && snap.threads.length > 0) {
-      state.selectedThreadId = snap.threads[0]!.thread_id;
+    const visibleThreads = getFilteredThreads();
+    if (
+      !state.selectedThreadId ||
+      (visibleThreads.length > 0 &&
+        !visibleThreads.some((t) => t.thread_id === state.selectedThreadId))
+    ) {
+      state.selectedThreadId = visibleThreads[0]?.thread_id ?? null;
     }
 
     if (state.selectedThreadId) {
@@ -208,6 +234,8 @@ async function refreshAll(silent = false): Promise<void> {
       } catch {
         state.threadDetail = null;
       }
+    } else {
+      state.threadDetail = null;
     }
   } catch (err) {
     if (!silent) {
@@ -421,7 +449,7 @@ function renderInboxTab(): string {
               </div>
               <span class="mono" style="color:var(--fg-2)">hop ${m.hop_count} &middot; ${esc(relTime(m.created_at))}</span>
             </div>
-            <div class="msg-body">${esc(m.body)}</div>
+            <div class="msg-body">${renderMarkdownLite(m.body)}</div>
             <div class="msg-foot">
               <div>
                 <span>mode: <b>${esc(d.effective_mode)}</b></span>
@@ -523,19 +551,37 @@ function renderInboxTab(): string {
 }
 
 function renderApprovalsTab(): string {
-  const held = state.snapshot?.held_messages ?? [];
-  if (held.length === 0) {
+  const allHeld = state.snapshot?.held_messages ?? [];
+  const filteredHeld =
+    state.projectFilter === "ALL"
+      ? allHeld
+      : allHeld.filter(
+          (item) =>
+            item.message.from_project === state.projectFilter ||
+            item.message.to_project === state.projectFilter,
+        );
+
+  const filterBanner =
+    state.projectFilter !== "ALL"
+      ? `<div class="proj-card">
+          <div>Showing held approvals involving <b>${esc(state.projectFilter)}</b> (${filteredHeld.length} of ${allHeld.length} total)</div>
+          <button class="btn btn-sm" id="btn-clear-project-filter">Show All Projects</button>
+        </div>`
+      : "";
+
+  if (filteredHeld.length === 0) {
     return `
       <div class="section-scroll">
+        ${filterBanner}
         <div class="empty">
-          No messages currently awaiting owner approval.<br/>
+          No messages currently awaiting owner approval${state.projectFilter !== "ALL" ? ` for <b>${esc(state.projectFilter)}</b>` : ""}.<br/>
           Messages with <code>status: "NEEDS-OWNER"</code> or threads hitting <code>max_hops</code> appear here before reaching target agents.
         </div>
       </div>
     `;
   }
 
-  const cards = held
+  const cards = filteredHeld
     .map((item) => {
       const m = item.message;
       const d = item.delivery;
@@ -550,7 +596,7 @@ function renderApprovalsTab(): string {
             </div>
             <span class="mono" style="color:var(--fg-2)">${esc(m.thread_id)} &middot; ${esc(relTime(m.created_at))}</span>
           </div>
-          <div class="msg-body"><strong>${esc(m.topic)}</strong>\n\n${esc(m.body)}</div>
+          <div class="msg-body"><strong>${esc(m.topic)}</strong>\n\n${renderMarkdownLite(m.body)}</div>
           <div class="msg-foot">
             <span>Hidden from target agent until approved.</span>
             <div style="display:flex;gap:6px">
@@ -563,7 +609,7 @@ function renderApprovalsTab(): string {
     })
     .join("");
 
-  return `<div class="section-scroll">${cards}</div>`;
+  return `<div class="section-scroll">${filterBanner}${cards}</div>`;
 }
 
 function renderSessionsTab(): string {
@@ -842,6 +888,23 @@ function bindEvents(): void {
 
   document.getElementById("project-filter")?.addEventListener("change", (ev) => {
     state.projectFilter = (ev.target as HTMLSelectElement).value;
+    const filtered = getFilteredThreads();
+    if (
+      filtered.length > 0 &&
+      !filtered.some((t) => t.thread_id === state.selectedThreadId)
+    ) {
+      void selectThread(filtered[0]!.thread_id);
+      return;
+    }
+    if (filtered.length === 0) {
+      state.selectedThreadId = null;
+      state.threadDetail = null;
+    }
+    render();
+  });
+
+  document.getElementById("btn-clear-project-filter")?.addEventListener("click", () => {
+    state.projectFilter = "ALL";
     render();
   });
 
@@ -987,7 +1050,14 @@ async function boot(): Promise<void> {
     render();
   };
 
-  app.ontoolresult = () => {
+  app.ontoolresult = (result) => {
+    const sc = (result as { structuredContent?: { project?: string; tab?: ActiveTab; thread_id?: string | null } })
+      ?.structuredContent;
+    if (sc?.project) state.projectFilter = sc.project;
+    if (sc?.tab && ["inbox", "approvals", "sessions", "audit"].includes(sc.tab)) {
+      state.tab = sc.tab;
+    }
+    if (sc?.thread_id) state.selectedThreadId = sc.thread_id;
     void refreshAll(true);
   };
 
