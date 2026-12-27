@@ -46,11 +46,27 @@ function formatSuccess(payload: unknown) {
   };
 }
 
-export function createMessengerMcpServer(bus: MessageBus): McpServer {
+export function createMessengerMcpServer(
+  busOrHomeDir?: MessageBus | string,
+): McpServer {
   const server = new McpServer({
     name: "agy-messenger-bus",
     version: "0.1.0",
   });
+
+  // Open a fresh SQLite handle per tool call when given a dataDir (or undefined),
+  // avoiding long-lived WAL/shm snapshots and allowing clean WAL checkpoints.
+  function withBus<T>(fn: (bus: MessageBus) => T): T {
+    if (busOrHomeDir instanceof MessageBus) {
+      return fn(busOrHomeDir);
+    }
+    const bus = new MessageBus(busOrHomeDir, { skipMigrations: true });
+    try {
+      return fn(bus);
+    } finally {
+      bus.close();
+    }
+  }
 
   server.tool(
     "bus_send",
@@ -96,7 +112,7 @@ export function createMessengerMcpServer(bus: MessageBus): McpServer {
     },
     async (args) => {
       try {
-        const result = bus.sendMessage(args);
+        const result = withBus((bus) => bus.sendMessage(args));
         return formatSuccess({
           id: result.message.id,
           thread_id: result.message.thread_id,
@@ -147,10 +163,12 @@ export function createMessengerMcpServer(bus: MessageBus): McpServer {
     },
     async (args) => {
       try {
-        const result = bus.getInbox({
-          ...args,
-          include_held_bodies: false,
-        });
+        const result = withBus((bus) =>
+          bus.getInbox({
+            ...args,
+            include_held_bodies: false,
+          }),
+        );
         return formatSuccess(result);
       } catch (err) {
         return formatError(err);
@@ -174,11 +192,13 @@ export function createMessengerMcpServer(bus: MessageBus): McpServer {
     },
     async (args) => {
       try {
-        const result = bus.readThread({
-          thread_or_msg_id: args.thread_or_msg_id,
-          caller_conversation_id: args.conversation_id,
-          is_owner: false,
-        });
+        const result = withBus((bus) =>
+          bus.readThread({
+            thread_or_msg_id: args.thread_or_msg_id,
+            caller_conversation_id: args.conversation_id,
+            is_owner: false,
+          }),
+        );
         return formatSuccess(result);
       } catch (err) {
         return formatError(err);
@@ -206,7 +226,7 @@ export function createMessengerMcpServer(bus: MessageBus): McpServer {
     },
     async (args) => {
       try {
-        const result = bus.ackMessages(args);
+        const result = withBus((bus) => bus.ackMessages(args));
         return formatSuccess(result);
       } catch (err) {
         return formatError(err);
@@ -226,7 +246,7 @@ export function createMessengerMcpServer(bus: MessageBus): McpServer {
     },
     async (args) => {
       try {
-        const sessions = bus.listSessions(args.project);
+        const sessions = withBus((bus) => bus.listSessions(args.project));
         return formatSuccess({ count: sessions.length, sessions });
       } catch (err) {
         return formatError(err);
@@ -258,7 +278,7 @@ export function createMessengerMcpServer(bus: MessageBus): McpServer {
     },
     async (args) => {
       try {
-        const session = bus.updateSessionRegistration(args);
+        const session = withBus((bus) => bus.updateSessionRegistration(args));
         return formatSuccess({ session });
       } catch (err) {
         return formatError(err);
@@ -282,7 +302,9 @@ export function createMessengerMcpServer(bus: MessageBus): McpServer {
     },
     async (args) => {
       try {
-        const result = bus.exportMarkdown({ ...args, is_owner: false });
+        const result = withBus((bus) =>
+          bus.exportMarkdown({ ...args, is_owner: false }),
+        );
         return formatSuccess(result);
       } catch (err) {
         return formatError(err);

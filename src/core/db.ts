@@ -121,14 +121,19 @@ const MIGRATIONS: Migration[] = [
   },
 ];
 
-export function openBusDatabase(dbPath: string): DatabaseSync {
+export function openBusDatabase(
+  dbPath: string,
+  options?: { skipMigrations?: boolean },
+): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   // Configure concurrency & durability pragmas before any writes
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA foreign_keys = ON;");
-  runMigrations(db);
+  if (!options?.skipMigrations) {
+    runMigrations(db);
+  }
   return db;
 }
 

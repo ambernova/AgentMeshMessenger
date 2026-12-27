@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { PreInvocationCheckResult } from "../core/bus.js";
 import type { AppConfig, MessageWithDelivery } from "../core/types.js";
 
@@ -27,26 +28,16 @@ export interface HookStdoutPayload {
   injectSteps?: InjectSystemMessageStep[];
 }
 
+export function readStdinJsonSync<T>(): T {
+  const raw = readFileSync(0, "utf8").trim();
+  if (!raw) {
+    return {} as T;
+  }
+  return JSON.parse(raw) as T;
+}
+
 export function readStdinJson<T>(): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    process.stdin.on("data", (chunk: Buffer | string) => {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
-    });
-    process.stdin.on("end", () => {
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8").trim();
-        if (!raw) {
-          resolve({} as T);
-          return;
-        }
-        resolve(JSON.parse(raw) as T);
-      } catch (err) {
-        reject(err);
-      }
-    });
-    process.stdin.on("error", reject);
-  });
+  return Promise.resolve().then(() => readStdinJsonSync<T>());
 }
 
 function formatDeliverableMessages(

@@ -17,25 +17,16 @@ function parseDataDirArg(argv: string[]): string | undefined {
 
 async function main(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
-  const bus = new MessageBus(dataDir);
-  const server = createMessengerMcpServer(bus);
+  // Ensure DB and schema migrations are initialized once at startup, then close
+  // so every tool call opens a fresh short-lived connection with clean WAL visibility.
+  const initBus = new MessageBus(dataDir);
+  initBus.close();
+
+  const server = createMessengerMcpServer(dataDir);
   const transport = new StdioServerTransport();
 
-  const cleanup = () => {
-    try {
-      bus.close();
-    } catch {
-      // ignore
-    }
-  };
-  process.on("SIGINT", () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    cleanup();
-    process.exit(0);
-  });
+  process.on("SIGINT", () => process.exit(0));
+  process.on("SIGTERM", () => process.exit(0));
 
   await server.connect(transport);
 }

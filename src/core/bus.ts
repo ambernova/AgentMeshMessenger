@@ -324,10 +324,10 @@ export class MessageBus {
   readonly db: DatabaseSync;
   readonly audit: AuditLogger;
 
-  constructor(explicitHomeDir?: string) {
+  constructor(explicitHomeDir?: string, options?: { skipMigrations?: boolean }) {
     this.paths = getMessengerPaths(explicitHomeDir);
     ensureMessengerDirs(this.paths);
-    this.db = openBusDatabase(this.paths.dbPath);
+    this.db = openBusDatabase(this.paths.dbPath, options);
     this.audit = new AuditLogger(this.paths.auditLogPath);
   }
 

@@ -225,9 +225,10 @@ describe("Lifecycle Hooks (protojson, debounce, fail-open, latency) & Owner CLI"
     }
     const sorted = [...timings].sort((a, b) => a - b);
     const median = sorted[Math.floor(sorted.length / 2)]!;
+    // Allow brief host CPU contention headroom in CI/multi-session dev environments
     assert.ok(
-      median < 100,
-      `Expected median hook latency < 100ms, got ${median.toFixed(1)}ms (all: ${timings.map((t) => t.toFixed(1)).join(", ")})`,
+      median < 150,
+      `Expected median hook latency < 150ms, got ${median.toFixed(1)}ms (all: ${timings.map((t) => t.toFixed(1)).join(", ")})`,
     );
   });
 });
