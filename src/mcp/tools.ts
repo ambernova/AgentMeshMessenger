@@ -454,7 +454,7 @@ export function createMessengerMcpServer(
           .optional()
           .describe("Optional caller conversation_id to auto-resolve the current project alias when project is omitted."),
         tab: z
-          .enum(["inbox", "approvals", "sessions", "audit"])
+          .enum(["inbox", "approvals", "sessions", "analytics", "audit"])
           .optional()
           .describe("Optional initial tab to open."),
         thread_id: z
@@ -871,6 +871,58 @@ export function createMessengerMcpServer(
       try {
         const result = withBus((bus) => bus.runRetentionMaintenance(args));
         return formatSuccess(result);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_get_analytics",
+    {
+      title: "Get Workflow Analytics (Owner)",
+      description:
+        "App-only: Compute project message volumes, time-series activity, pairwise flow matrix, lifecycle latency decomposition, governance health, push reliability, and slowest threads.",
+      inputSchema: {
+        since: z.string().min(1).optional(),
+        until: z.string().min(1).optional(),
+        project: z.string().min(1).optional(),
+        include_archived: z.boolean().optional().default(true),
+        tz_offset_minutes: z.number().int().min(-840).max(840).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const report = withBus((bus) => bus.getAnalytics(args));
+        return formatSuccess(report);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_export_analytics",
+    {
+      title: "Export Workflow Analytics (Owner)",
+      description:
+        "App-only: Export the current analytics report as CSV or JSON into ~/.config/agy-messenger/exports/ and return the file path and payload.",
+      inputSchema: {
+        format: z.enum(["csv", "json"]),
+        since: z.string().min(1).optional(),
+        until: z.string().min(1).optional(),
+        project: z.string().min(1).optional(),
+        include_archived: z.boolean().optional().default(true),
+        tz_offset_minutes: z.number().int().min(-840).max(840).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const { format, ...query } = args;
+        const exported = withBus((bus) => bus.exportAnalytics(query, format));
+        return formatSuccess(exported);
       } catch (err) {
         return formatError(err);
       }

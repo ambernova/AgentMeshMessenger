@@ -272,3 +272,136 @@ export interface AuditEvent {
   event: string;
   [key: string]: unknown;
 }
+
+export interface AnalyticsQuery {
+  since?: string;
+  until?: string;
+  project?: string;
+  include_archived?: boolean;
+  tz_offset_minutes?: number;
+}
+
+export interface LatencySummary {
+  count: number;
+  mean_ms: number | null;
+  median_ms: number | null;
+  p95_ms: number | null;
+  min_ms: number | null;
+  max_ms: number | null;
+}
+
+export interface ProjectVolumeStat {
+  project: string;
+  sent: number;
+  received: number;
+  total: number;
+  acked_received: number;
+  pending_received: number;
+  held_received: number;
+}
+
+export interface TimeBucketStat {
+  bucket_key: string;
+  label: string;
+  total: number;
+  by_status: Record<MessageStatus, number>;
+}
+
+export interface PairwiseFlowCell {
+  from_project: string;
+  to_project: string;
+  message_count: number;
+  thread_count: number;
+  agreed_thread_count: number;
+  completion_rate: number | null;
+}
+
+export interface ProjectLatencyStat {
+  project: string;
+  message_count: number;
+  owner_wait_mean_ms: number | null;
+  queue_wait_mean_ms: number | null;
+  agent_work_mean_ms: number | null;
+  end_to_end_ack: LatencySummary;
+  reply_turnaround: LatencySummary;
+}
+
+export interface ThreadPerformanceRow {
+  thread_id: string;
+  topic: string;
+  created_by_project: string;
+  participants: string[];
+  message_count: number;
+  hop_count: number;
+  max_hops: number;
+  latest_status: MessageStatus;
+  completed: boolean;
+  had_owner_gate: boolean;
+  archived: boolean;
+  created_at: string;
+  completed_at: string | null;
+  duration_ms: number | null;
+}
+
+export interface AnalyticsReport {
+  generated_at: string;
+  filters: {
+    since: string | null;
+    until: string | null;
+    project: string | null;
+    include_archived: boolean;
+  };
+  kpis: {
+    total_messages: number;
+    total_threads: number;
+    active_threads: number;
+    completed_threads: number;
+    archived_threads: number;
+    completion_rate: number | null;
+    autonomy_rate: number | null;
+    ack_latency: LatencySummary;
+    thread_completion_time: LatencySummary;
+    owner_approval_wait: LatencySummary;
+    reply_turnaround: LatencySummary;
+    avg_hops_to_resolution: number | null;
+    total_held_events: number;
+  };
+  project_volumes: ProjectVolumeStat[];
+  volume_over_time: {
+    granularity: "hour" | "day";
+    buckets: TimeBucketStat[];
+  };
+  flow_matrix: {
+    projects: string[];
+    cells: PairwiseFlowCell[];
+  };
+  latency_by_project: ProjectLatencyStat[];
+  hop_distribution: Array<{ bucket: string; count: number }>;
+  governance: {
+    holds_by_reason: Record<string, number>;
+    policy_blocks: number;
+    route_denies: number;
+    owner_approvals: number;
+    owner_dismissals: number;
+    undo_cancellations: number;
+  };
+  reliability: {
+    push_count: number;
+    passive_count: number;
+    dispatched_or_acked_push: number;
+    first_attempt_push: number;
+    retried_push: number;
+    failed_count: number;
+    pending_push: number;
+    first_attempt_rate: number | null;
+  };
+  slowest_threads: ThreadPerformanceRow[];
+}
+
+export interface AnalyticsExportResult {
+  file_path: string;
+  filename: string;
+  format: "csv" | "json";
+  bytes: number;
+  content: string;
+}

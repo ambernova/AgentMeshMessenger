@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { computeAnalyticsReport, formatAnalyticsCsv } from "./analytics.js";
 import { AuditLogger } from "./audit.js";
 import {
   loadConfig,
@@ -13,6 +14,9 @@ import { writeAppendOnlyMarkdown } from "./mirror.js";
 import { ensureMessengerDirs, getMessengerPaths, type MessengerPaths } from "./paths.js";
 import { evaluatePolicy, loadPolicy } from "./policy.js";
 import type {
+  AnalyticsExportResult,
+  AnalyticsQuery,
+  AnalyticsReport,
   AppConfig,
   AuditEvent,
   DeliveryMode,
@@ -2586,5 +2590,53 @@ export class MessageBus {
     }
 
     return result;
+  }
+
+  /**
+   * Compute full workflow analytics (volumes, time-series, pairwise flow matrix,
+   * lifecycle latency decomposition, governance, push reliability, and thread
+   * performance) over the requested date range and optional project filter.
+   */
+  getAnalytics(query: AnalyticsQuery = {}): AnalyticsReport {
+    return computeAnalyticsReport(this.db, this.paths.auditLogPath, query);
+  }
+
+  /**
+   * Export the analytics report for the requested period as CSV or JSON under
+   * `<homeDir>/exports/` and return both the written file path and content.
+   */
+  exportAnalytics(
+    query: AnalyticsQuery,
+    format: "csv" | "json",
+  ): AnalyticsExportResult {
+    const report = this.getAnalytics(query);
+    const exportsDir = join(this.paths.homeDir, "exports");
+    mkdirSync(exportsDir, { recursive: true, mode: 0o700 });
+
+    const stamp = new Date()
+      .toISOString()
+      .replace(/[:.]/g, "-")
+      .replace("T", "_")
+      .slice(0, 19);
+    const projSlug = (report.filters.project ?? "all")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-");
+    const filename = `analytics-${projSlug}-${stamp}.${format}`;
+    const filePath = join(exportsDir, filename);
+
+    const content =
+      format === "csv"
+        ? formatAnalyticsCsv(report)
+        : `${JSON.stringify(report, null, 2)}\n`;
+
+    writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+
+    return {
+      file_path: filePath,
+      filename,
+      format,
+      bytes: Buffer.byteLength(content, "utf8"),
+      content,
+    };
   }
 }

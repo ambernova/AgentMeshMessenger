@@ -18,5 +18,6 @@ Immediately open the **Inter-Project Inbox** MCP App in the right side pane scop
    - `all` → call `bus_open_inbox` with `tab: "inbox"` (omitting `project` to show all projects).
    - `approvals` → call `bus_open_inbox` with `project: "<current-project>"`, `tab: "approvals"`.
    - `sessions` → call `bus_open_inbox` with `project: "<current-project>"`, `tab: "sessions"`.
+   - `analytics` → call `bus_open_inbox` with `project: "<current-project>"`, `tab: "analytics"`.
    - `audit` → call `bus_open_inbox` with `project: "<current-project>"`, `tab: "audit"`.
 3. Reply in **1–2 concise sentences** summarizing the returned counts (threads, unread, held approvals) and letting the user know the **Inter-Project Inbox** side pane is open. Do not attempt to approve held messages yourself.

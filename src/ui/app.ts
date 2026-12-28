@@ -4,6 +4,12 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import { z } from "zod";
+import type { AnalyticsExportResult, AnalyticsReport } from "../core/types.js";
+import {
+  renderAnalyticsTab,
+  type AnalyticsDatePreset,
+  type AnalyticsThreadSort,
+} from "./analytics-view.js";
 
 interface ThreadSummary {
   thread_id: string;
@@ -148,7 +154,7 @@ interface ThreadDetailPayload {
   messages: MessageWithDelivery[];
 }
 
-type ActiveTab = "inbox" | "approvals" | "sessions" | "audit";
+type ActiveTab = "inbox" | "approvals" | "sessions" | "analytics" | "audit";
 type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER" | "ARCHIVED";
 type DatePreset = "TODAY" | "THIS_WEEK" | "THIS_MONTH" | "CUSTOM" | "ALL";
 
@@ -162,6 +168,15 @@ const state = {
   selectedThreadId: null as string | null,
   snapshot: null as SnapshotPayload | null,
   threadDetail: null as ThreadDetailPayload | null,
+  analyticsReport: null as AnalyticsReport | null,
+  analyticsLoading: false,
+  analyticsDatePreset: "TODAY" as AnalyticsDatePreset,
+  analyticsCustomFrom: "",
+  analyticsCustomTo: "",
+  analyticsProjectFilter: "ALL",
+  analyticsIncludeArchived: true,
+  analyticsThreadSort: "duration" as AnalyticsThreadSort,
+  lastAnalyticsExport: null as { file_path: string; filename: string; format: "csv" | "json" } | null,
   lastRetentionResult: null as RetentionResult | null,
   composeOpen: false,
   busy: false,
@@ -223,13 +238,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function getDateWindow(): { startMs: number | null; endMs: number | null } {
+function getDateWindowFor(
+  preset: DatePreset,
+  customFrom: string,
+  customTo: string,
+): { startMs: number | null; endMs: number | null } {
   const now = new Date();
-  if (state.datePreset === "TODAY") {
+  if (preset === "TODAY") {
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     return { startMs: start, endMs: null };
   }
-  if (state.datePreset === "THIS_WEEK") {
+  if (preset === "THIS_WEEK") {
     // Start of local week (Monday 00:00)
     const day = now.getDay();
     const diffToMon = (day + 6) % 7;
@@ -240,16 +259,16 @@ function getDateWindow(): { startMs: number | null; endMs: number | null } {
     ).getTime();
     return { startMs: start, endMs: null };
   }
-  if (state.datePreset === "THIS_MONTH") {
+  if (preset === "THIS_MONTH") {
     const start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
     return { startMs: start, endMs: null };
   }
-  if (state.datePreset === "CUSTOM") {
-    const startMs = state.customDateFrom
-      ? new Date(`${state.customDateFrom}T00:00:00`).getTime()
+  if (preset === "CUSTOM") {
+    const startMs = customFrom
+      ? new Date(`${customFrom}T00:00:00`).getTime()
       : null;
-    const endMs = state.customDateTo
-      ? new Date(`${state.customDateTo}T23:59:59.999`).getTime()
+    const endMs = customTo
+      ? new Date(`${customTo}T23:59:59.999`).getTime()
       : null;
     return {
       startMs: startMs && !Number.isNaN(startMs) ? startMs : null,
@@ -257,6 +276,91 @@ function getDateWindow(): { startMs: number | null; endMs: number | null } {
     };
   }
   return { startMs: null, endMs: null };
+}
+
+function getDateWindow(): { startMs: number | null; endMs: number | null } {
+  return getDateWindowFor(state.datePreset, state.customDateFrom, state.customDateTo);
+}
+
+function buildAnalyticsQueryArgs(): Record<string, unknown> {
+  const { startMs, endMs } = getDateWindowFor(
+    state.analyticsDatePreset,
+    state.analyticsCustomFrom,
+    state.analyticsCustomTo,
+  );
+  const args: Record<string, unknown> = {
+    include_archived: state.analyticsIncludeArchived,
+    tz_offset_minutes: new Date().getTimezoneOffset(),
+  };
+  if (startMs !== null) args.since = new Date(startMs).toISOString();
+  if (endMs !== null) args.until = new Date(endMs).toISOString();
+  if (state.analyticsProjectFilter !== "ALL") {
+    args.project = state.analyticsProjectFilter;
+  }
+  return args;
+}
+
+async function refreshAnalytics(silent = false): Promise<void> {
+  if (!silent) {
+    state.analyticsLoading = true;
+    render();
+  }
+  try {
+    state.analyticsReport = await callAppTool<AnalyticsReport>(
+      "app_get_analytics",
+      buildAnalyticsQueryArgs(),
+    );
+  } catch (err) {
+    if (!silent) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  } finally {
+    state.analyticsLoading = false;
+    render();
+  }
+}
+
+async function handleExportAnalytics(format: "csv" | "json"): Promise<void> {
+  try {
+    state.analyticsLoading = true;
+    render();
+    const exported = await callAppTool<AnalyticsExportResult>(
+      "app_export_analytics",
+      {
+        format,
+        ...buildAnalyticsQueryArgs(),
+      },
+    );
+    state.lastAnalyticsExport = {
+      file_path: exported.file_path,
+      filename: exported.filename,
+      format: exported.format,
+    };
+    try {
+      await navigator.clipboard?.writeText(exported.content);
+    } catch {
+      // Clipboard may be restricted in some sandboxed frames
+    }
+    try {
+      const blob = new Blob([exported.content], {
+        type: format === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = exported.filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      // File is still saved on disk and openable via Open File button
+    }
+    showToast(`Exported ${exported.filename} (${formatBytes(exported.bytes)}).`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    state.analyticsLoading = false;
+    render();
+  }
 }
 
 function showToast(text: string, isError = false, undoMsgId?: string): void {
@@ -342,6 +446,17 @@ async function refreshAll(silent = false): Promise<void> {
       }
     } else {
       state.threadDetail = null;
+    }
+
+    if (state.tab === "analytics") {
+      try {
+        state.analyticsReport = await callAppTool<AnalyticsReport>(
+          "app_get_analytics",
+          buildAnalyticsQueryArgs(),
+        );
+      } catch {
+        // Keep previous analytics snapshot on silent background poll error
+      }
     }
   } catch (err) {
     if (!silent) {
@@ -1240,6 +1355,19 @@ function render(): void {
     tabBody = renderApprovalsTab();
   } else if (state.tab === "sessions") {
     tabBody = renderSessionsTab();
+  } else if (state.tab === "analytics") {
+    tabBody = renderAnalyticsTab({
+      report: state.analyticsReport,
+      loading: state.analyticsLoading,
+      datePreset: state.analyticsDatePreset,
+      customDateFrom: state.analyticsCustomFrom,
+      customDateTo: state.analyticsCustomTo,
+      projectFilter: state.analyticsProjectFilter,
+      includeArchived: state.analyticsIncludeArchived,
+      threadSort: state.analyticsThreadSort,
+      projects: getProjectOptions(),
+      lastExport: state.lastAnalyticsExport,
+    });
   } else {
     tabBody = renderAuditTab();
   }
@@ -1264,6 +1392,9 @@ function render(): void {
       </button>
       <button class="tab-btn ${state.tab === "sessions" ? "active" : ""}" data-tab="sessions">
         Sessions <span class="count-pill">${sessionCount}</span>
+      </button>
+      <button class="tab-btn ${state.tab === "analytics" ? "active" : ""}" data-tab="analytics">
+        Analytics
       </button>
       <button class="tab-btn ${state.tab === "audit" ? "active" : ""}" data-tab="audit">
         Audit &amp; Storage
@@ -1314,7 +1445,71 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-tab]").forEach((el) => {
     el.addEventListener("click", () => {
       state.tab = el.dataset.tab as ActiveTab;
+      if (state.tab === "analytics") {
+        void refreshAnalytics(false);
+        return;
+      }
       render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-analytics-preset]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.analyticsDatePreset = el.dataset.analyticsPreset as AnalyticsDatePreset;
+      state.lastAnalyticsExport = null;
+      void refreshAnalytics(false);
+    });
+  });
+
+  document.getElementById("analytics-date-from")?.addEventListener("change", (ev) => {
+    state.analyticsCustomFrom = (ev.target as HTMLInputElement).value;
+    state.lastAnalyticsExport = null;
+    void refreshAnalytics(false);
+  });
+
+  document.getElementById("analytics-date-to")?.addEventListener("change", (ev) => {
+    state.analyticsCustomTo = (ev.target as HTMLInputElement).value;
+    state.lastAnalyticsExport = null;
+    void refreshAnalytics(false);
+  });
+
+  document.getElementById("analytics-project-filter")?.addEventListener("change", (ev) => {
+    state.analyticsProjectFilter = (ev.target as HTMLSelectElement).value;
+    state.lastAnalyticsExport = null;
+    void refreshAnalytics(false);
+  });
+
+  document.getElementById("analytics-include-archived")?.addEventListener("change", (ev) => {
+    state.analyticsIncludeArchived = (ev.target as HTMLInputElement).checked;
+    state.lastAnalyticsExport = null;
+    void refreshAnalytics(false);
+  });
+
+  document.getElementById("btn-export-analytics-csv")?.addEventListener("click", () => {
+    void handleExportAnalytics("csv");
+  });
+
+  document.getElementById("btn-export-analytics-json")?.addEventListener("click", () => {
+    void handleExportAnalytics("json");
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-analytics-sort]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.analyticsThreadSort = el.dataset.analyticsSort as AnalyticsThreadSort;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-drill-thread]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tid = el.dataset.drillThread;
+      const isArchived = el.dataset.drillArchived === "true";
+      if (!tid) return;
+      state.tab = "inbox";
+      state.datePreset = "ALL";
+      state.projectFilter = "ALL";
+      state.statusFilter = isArchived ? "ARCHIVED" : "ALL";
+      void selectThread(tid);
     });
   });
 
@@ -1616,8 +1811,11 @@ async function boot(): Promise<void> {
   // Register ALL handlers BEFORE calling app.connect()
   app.ontoolinput = ({ arguments: args }) => {
     const a = (args ?? {}) as { project?: string; tab?: ActiveTab; thread_id?: string };
-    if (a.project) state.projectFilter = a.project;
-    if (a.tab && ["inbox", "approvals", "sessions", "audit"].includes(a.tab)) {
+    if (a.project) {
+      state.projectFilter = a.project;
+      state.analyticsProjectFilter = a.project;
+    }
+    if (a.tab && ["inbox", "approvals", "sessions", "analytics", "audit"].includes(a.tab)) {
       state.tab = a.tab;
     }
     if (a.thread_id) {
@@ -1630,8 +1828,11 @@ async function boot(): Promise<void> {
   app.ontoolresult = (result) => {
     const sc = (result as { structuredContent?: { project?: string; tab?: ActiveTab; thread_id?: string | null } })
       ?.structuredContent;
-    if (sc?.project) state.projectFilter = sc.project;
-    if (sc?.tab && ["inbox", "approvals", "sessions", "audit"].includes(sc.tab)) {
+    if (sc?.project) {
+      state.projectFilter = sc.project;
+      state.analyticsProjectFilter = sc.project;
+    }
+    if (sc?.tab && ["inbox", "approvals", "sessions", "analytics", "audit"].includes(sc.tab)) {
       state.tab = sc.tab;
     }
     if (sc?.thread_id) {
