@@ -8,6 +8,7 @@ export interface TickOutcome {
   dispatched: string[];
   held: string[];
   deferred_busy: string[];
+  deferred_external: string[];
   deferred_no_session: string[];
   errors: Array<{ message_id: string; error: string }>;
 }
@@ -103,6 +104,9 @@ export class PushRouterEngine {
         includeArchived: false,
       });
       for (const s of sessions) {
+        if (s.client_type && s.client_type !== "antigravity") {
+          continue;
+        }
         result.checked++;
         const meta = await this.client.getConversationMetadata(s.conversation_id);
         if (meta.runState === "UNAVAILABLE") {
@@ -131,6 +135,7 @@ export class PushRouterEngine {
       dispatched: [],
       held: [],
       deferred_busy: [],
+      deferred_external: [],
       deferred_no_session: [],
       errors: [],
     };
@@ -165,11 +170,17 @@ export class PushRouterEngine {
         }
 
         const candidates = bus.getPushCandidateSessions(item);
+        const agyCandidates = candidates.filter(
+          (c) => !c.client_type || c.client_type === "antigravity",
+        );
+        const externalCandidates = candidates.filter(
+          (c) => c.client_type && c.client_type !== "antigravity",
+        );
         let dispatchedTarget: string | null = null;
         let sawBusy = false;
         let sawUnavailable = false;
 
-        for (const candidate of candidates) {
+        for (const candidate of agyCandidates) {
           const meta = this.client.getConversationMetadata
             ? await this.client.getConversationMetadata(candidate.conversation_id)
             : {
@@ -305,6 +316,14 @@ export class PushRouterEngine {
             message_id: msg.id,
             error: "Language server unavailable",
           });
+          continue;
+        }
+
+        // External MCP clients (Claude Code, Codex, Cursor, etc.) cannot be woken via
+        // Antigravity's agentapi; keep the delivery pending cleanly for their hook/pull
+        // without burning push retry attempts or spawning an Antigravity conversation.
+        if (externalCandidates.length > 0) {
+          outcome.deferred_external.push(msg.id);
           continue;
         }
 

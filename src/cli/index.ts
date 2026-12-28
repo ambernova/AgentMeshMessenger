@@ -85,6 +85,8 @@ Commands:
   stats [--today|--week|--month|--all] [--since <ISO>] [--until <ISO>] [--project <alias>] [--no-archived] [--export <csv|json>]
                                       Show workflow analytics, latency breakdown & bars in terminal
   ui [--port <port>] [--no-open]      Launch local loopback web UI (127.0.0.1) for Inbox & Analytics
+  setup-client <claude|codex|cursor|mcp>
+                                      Print locked-down agent-only MCP config snippet for external AI clients
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
   install [--target <dir>] [--symlink] Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger (copies by default so UI logo assets resolve cleanly)
@@ -380,6 +382,107 @@ async function runUiServer(
   });
 }
 
+function runSetupClient(
+  targetRaw: string | undefined,
+  dataDir: string | undefined,
+  asJson: boolean,
+): void {
+  const target = (targetRaw ?? "").trim().toLowerCase();
+  const validTargets = new Set(["claude", "claude-code", "codex", "cursor", "mcp"]);
+  if (!validTargets.has(target)) {
+    throw new BusError(
+      "INVALID_INPUT",
+      "Usage: agy-messenger setup-client <claude|codex|cursor|mcp>",
+    );
+  }
+
+  const pluginBinDir = join(homedir(), ".gemini", "config", "plugins", "agy-messenger", "bin");
+  const scriptDir = dirname(resolve(process.argv[1] ?? "."));
+  const mcpServerPath = existsSync(join(pluginBinDir, "mcp-server.mjs"))
+    ? join(pluginBinDir, "mcp-server.mjs")
+    : join(scriptDir, "mcp-server.mjs");
+  const claudeHookPath = existsSync(join(pluginBinDir, "hook-claude.mjs"))
+    ? join(pluginBinDir, "hook-claude.mjs")
+    : join(scriptDir, "hook-claude.mjs");
+
+  const normalizedClient =
+    target === "claude" || target === "claude-code" ? "claude-code" : target;
+  const serverArgs = [mcpServerPath, "--client", normalizedClient];
+  if (dataDir) {
+    serverArgs.push("--data-dir", resolve(expandTilde(dataDir)));
+  }
+
+  if (asJson) {
+    console.log(
+      JSON.stringify(
+        {
+          client: normalizedClient,
+          command: "node",
+          args: serverArgs,
+          agent_only: true,
+          ...(normalizedClient === "claude-code" ? { hook_command: `node ${claudeHookPath}` } : {}),
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  console.log(`Setup snippet for ${normalizedClient} (locked-down --agent-only mode, no owner app_* tools):\n`);
+  if (normalizedClient === "claude-code") {
+    console.log("1) Register MCP server via Claude Code CLI:");
+    console.log(
+      `   claude mcp add --scope user agy-messenger -- node ${serverArgs.map((a) => (a.includes(" ") ? JSON.stringify(a) : a)).join(" ")}`,
+    );
+    console.log("\n2) Optional: auto-inject unread messages on Claude Code turns (~/.claude/settings.json):");
+    console.log(
+      JSON.stringify(
+        {
+          hooks: {
+            SessionStart: [
+              { hooks: [{ type: "command", command: `node ${claudeHookPath}` }] },
+            ],
+            UserPromptSubmit: [
+              { hooks: [{ type: "command", command: `node ${claudeHookPath}` }] },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+    );
+  } else if (normalizedClient === "codex") {
+    console.log("1) Register MCP server via Codex CLI:");
+    console.log(
+      `   codex mcp add agy-messenger -- node ${serverArgs.map((a) => (a.includes(" ") ? JSON.stringify(a) : a)).join(" ")}`,
+    );
+    console.log("\n   Or add to ~/.codex/config.toml:");
+    console.log(`[mcp_servers.agy-messenger]`);
+    console.log(`command = "node"`);
+    console.log(`args = ${JSON.stringify(serverArgs)}`);
+  } else {
+    console.log("Add to your MCP client configuration (e.g., .cursor/mcp.json or mcp.json):");
+    console.log(
+      JSON.stringify(
+        {
+          mcpServers: {
+            "agy-messenger": {
+              command: "node",
+              args: serverArgs,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+  }
+  console.log("\nNotes:");
+  console.log("  - Messages sent to Antigravity projects wake idle Antigravity sessions via the Push Router.");
+  console.log("  - Owner approvals, Route Policies & Analytics remain gated to Antigravity Desktop or `agy-messenger ui`.");
+}
+
 async function main(): Promise<void> {
   const { command, positionals, flags } = parseArgs(process.argv.slice(2));
   const dataDir = getStringFlag(flags, "data-dir");
@@ -428,6 +531,11 @@ async function main(): Promise<void> {
 
     if (command === "ui") {
       await runUiServer(flags, dataDir, asJson);
+      return;
+    }
+
+    if (command === "setup-client") {
+      runSetupClient(positionals[0], dataDir, asJson);
       return;
     }
 

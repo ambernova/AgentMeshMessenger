@@ -70,6 +70,7 @@ interface MessageWithDelivery {
 interface SessionWithState {
   conversation_id: string;
   project_alias: string;
+  client_type?: string;
   title: string | null;
   role: string | null;
   topics: string[];
@@ -1071,15 +1072,29 @@ function renderSessionsTab(): string {
       ? `<tr><td colspan="7" class="empty">No registered sessions yet.</td></tr>`
       : sessions
           .map((s) => {
-            const dotClass =
-              s.run_state === "RUN_STATE_IDLE"
+            const clientType = s.client_type || "antigravity";
+            const isExternal = clientType !== "antigravity";
+            const clientLabel =
+              clientType === "antigravity"
+                ? "AGY"
+                : clientType === "claude-code"
+                  ? "Claude"
+                  : clientType === "codex"
+                    ? "Codex"
+                    : clientType === "cursor"
+                      ? "Cursor"
+                      : clientType.toUpperCase();
+            const dotClass = isExternal
+              ? "idle"
+              : s.run_state === "RUN_STATE_IDLE"
                 ? "idle"
                 : s.run_state === "RUN_STATE_RUNNING" ||
                     s.run_state === "RUN_STATE_CANCELLING"
                   ? "running"
                   : "offline";
-            const stateLabel =
-              s.run_state === "RUN_STATE_IDLE"
+            const stateLabel = isExternal
+              ? "EXTERNAL"
+              : s.run_state === "RUN_STATE_IDLE"
                 ? "IDLE"
                 : s.run_state === "RUN_STATE_RUNNING"
                   ? "RUNNING"
@@ -1089,7 +1104,10 @@ function renderSessionsTab(): string {
             return `
               <tr>
                 <td><b>${esc(s.project_alias)}</b></td>
-                <td>${s.title ? esc(s.title) : `<span style="color:var(--fg-3)">Untitled</span>`}</td>
+                <td>
+                  <span class="badge ${isExternal ? "status-PROPOSED" : ""}" style="margin-right:6px">${esc(clientLabel)}</span>
+                  ${s.title ? esc(s.title) : `<span style="color:var(--fg-3)">Untitled</span>`}
+                </td>
                 <td><span class="dot ${dotClass}"></span><span class="mono">${stateLabel}</span></td>
                 <td>${s.role ? `<span class="badge">${esc(s.role)}</span>` : `<span style="color:var(--fg-3)">-</span>`}</td>
                 <td>

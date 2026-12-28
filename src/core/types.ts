@@ -122,6 +122,7 @@ export interface PolicyResult {
 export interface SessionRecord {
   conversation_id: string;
   project_alias: string;
+  client_type: string;
   workspace_paths: string[];
   cwd: string;
   model_name: string | null;

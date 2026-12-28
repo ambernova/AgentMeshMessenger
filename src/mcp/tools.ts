@@ -92,13 +92,66 @@ function formatSuccess(payload: object) {
   };
 }
 
+export interface MessengerMcpServerOptions {
+  /** Omit all app_* owner tools, bus_open_inbox, and ui:// resource (mandatory for non-SEP-1865 hosts like Claude Code / Codex). */
+  agentOnly?: boolean;
+  /** Server-bound conversation_id for single-workspace external stdio MCP clients (auto-registered from cwd). */
+  boundConversationId?: string;
+  /** Client label (e.g., 'antigravity', 'claude-code', 'codex', 'cursor', 'mcp'). */
+  clientType?: string;
+}
+
 export function createMessengerMcpServer(
   busOrHomeDir?: MessageBus | string,
+  options: MessengerMcpServerOptions = {},
 ): McpServer {
   const server = new McpServer({
     name: "agy-messenger-bus",
     version: "0.1.0",
   });
+
+  const boundId = options.boundConversationId;
+  const requiredConvIdSchema = boundId
+    ? z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Optional caller session ID (auto-bound to this MCP connection's server-verified session).",
+        )
+    : z
+        .string()
+        .min(1)
+        .describe("Caller's Antigravity conversation_id (injected by SessionStart/PreInvocation).");
+
+  function resolveCallerConversationId(requestedId: string | undefined): string {
+    if (boundId) {
+      if (requestedId && requestedId !== boundId) {
+        throw new BusError(
+          "SENDER_SPOOF_BLOCKED",
+          `This external MCP connection (${options.clientType ?? "mcp"}) is bound to session '${boundId}' and cannot impersonate '${requestedId}'.`,
+        );
+      }
+      return boundId;
+    }
+    if (!requestedId) {
+      throw new BusError("INVALID_INPUT", "conversation_id is required.");
+    }
+    return requestedId;
+  }
+
+  function resolveOptionalConversationId(requestedId: string | undefined): string | undefined {
+    if (boundId) {
+      if (requestedId && requestedId !== boundId) {
+        throw new BusError(
+          "SENDER_SPOOF_BLOCKED",
+          `This external MCP connection (${options.clientType ?? "mcp"}) is bound to session '${boundId}' and cannot impersonate '${requestedId}'.`,
+        );
+      }
+      return boundId;
+    }
+    return requestedId;
+  }
 
   // Open a fresh SQLite handle per tool call when given a dataDir (or undefined),
   // avoiding long-lived WAL/shm snapshots and allowing clean WAL checkpoints.
@@ -116,12 +169,9 @@ export function createMessengerMcpServer(
 
   server.tool(
     "bus_send",
-    "Send an immutable inter-project message after validating schema and content policy. Requires the caller's registered conversation_id (injected at session start) so from_project is verified server-side.",
+    "Send an immutable inter-project message after validating schema and content policy. Uses the caller's server-verified session identity so from_project cannot be spoofed.",
     {
-      conversation_id: z
-        .string()
-        .min(1)
-        .describe("Caller's Antigravity conversation_id (injected by SessionStart/PreInvocation)."),
+      conversation_id: requiredConvIdSchema,
       to_project: z.string().min(1).describe("Target project alias (e.g., 'repo-b')."),
       topic: z.string().min(1).max(160).describe("Short subject or slug for the message."),
       body: z.string().min(1).describe("Markdown message payload."),
@@ -163,7 +213,10 @@ export function createMessengerMcpServer(
     },
     async (args) => {
       try {
-        const result = withBus((bus) => bus.sendMessage(args));
+        const callerId = resolveCallerConversationId(args.conversation_id);
+        const result = withBus((bus) =>
+          bus.sendMessage({ ...args, conversation_id: callerId }),
+        );
         return formatSuccess({
           id: result.message.id,
           thread_id: result.message.thread_id,
@@ -217,9 +270,11 @@ export function createMessengerMcpServer(
     },
     async (args) => {
       try {
+        const callerId = resolveOptionalConversationId(args.conversation_id);
         const result = withBus((bus) =>
           bus.getInbox({
             ...args,
+            conversation_id: callerId,
             include_held_bodies: false,
           }),
         );
@@ -246,10 +301,11 @@ export function createMessengerMcpServer(
     },
     async (args) => {
       try {
+        const callerId = resolveOptionalConversationId(args.conversation_id);
         const result = withBus((bus) =>
           bus.readThread({
             thread_or_msg_id: args.thread_or_msg_id,
-            caller_conversation_id: args.conversation_id,
+            caller_conversation_id: callerId,
             is_owner: false,
           }),
         );
@@ -264,10 +320,7 @@ export function createMessengerMcpServer(
     "bus_ack",
     "Acknowledge one or more delivered messages so lifecycle hooks do not re-inject them and other sessions know they are handled.",
     {
-      conversation_id: z
-        .string()
-        .min(1)
-        .describe("Caller's registered conversation_id."),
+      conversation_id: requiredConvIdSchema,
       message_ids: z
         .array(z.string().min(1))
         .min(1)
@@ -280,7 +333,10 @@ export function createMessengerMcpServer(
     },
     async (args) => {
       try {
-        const result = withBus((bus) => bus.ackMessages(args));
+        const callerId = resolveCallerConversationId(args.conversation_id);
+        const result = withBus((bus) =>
+          bus.ackMessages({ ...args, conversation_id: callerId }),
+        );
         return formatSuccess(result);
       } catch (err) {
         return formatError(err);
@@ -351,10 +407,7 @@ export function createMessengerMcpServer(
     "bus_register_session",
     "Attach a role or subscribed topics to the current session, or toggle accept_incoming routing.",
     {
-      conversation_id: z
-        .string()
-        .min(1)
-        .describe("Caller's registered conversation_id."),
+      conversation_id: requiredConvIdSchema,
       role: z
         .string()
         .nullable()
@@ -371,7 +424,10 @@ export function createMessengerMcpServer(
     },
     async (args) => {
       try {
-        const session = withBus((bus) => bus.updateSessionRegistration(args));
+        const callerId = resolveCallerConversationId(args.conversation_id);
+        const session = withBus((bus) =>
+          bus.updateSessionRegistration({ ...args, conversation_id: callerId }),
+        );
         return formatSuccess({ session });
       } catch (err) {
         return formatError(err);
@@ -404,6 +460,13 @@ export function createMessengerMcpServer(
       }
     },
   );
+
+  // In --agent-only / external MCP client mode (Claude Code, Codex, Cursor, etc.),
+  // strictly omit the UI resource and all 15 app_* owner tools so hosts without
+  // SEP-1865 visibility:["app"] filtering can never expose owner governance gates to models.
+  if (options.agentOnly) {
+    return server;
+  }
 
   // ---------------------------------------------------------------------------
   // Phase 3: MCP App Unified Inbox UI Resource + Entrypoint + App-Only Tools

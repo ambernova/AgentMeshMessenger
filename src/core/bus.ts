@@ -55,6 +55,8 @@ export interface RegisterSessionInput {
   conversation_id: string;
   workspace_paths: string[];
   cwd?: string;
+  client_type?: string;
+  role?: string | null;
   model_name?: string | null;
   title?: string | null;
   live_run_state?: string | null;
@@ -231,6 +233,7 @@ export interface OwnerComposeInput {
 interface SessionRow {
   conversation_id: string;
   project_alias: string;
+  client_type?: string | null;
   workspace_paths_json: string;
   cwd: string;
   model_name: string | null;
@@ -340,6 +343,7 @@ function mapSessionRow(row: SessionRow): SessionRecord {
   return {
     conversation_id: row.conversation_id,
     project_alias: row.project_alias,
+    client_type: row.client_type || "antigravity",
     workspace_paths: JSON.parse(row.workspace_paths_json) as string[],
     cwd: row.cwd,
     model_name: row.model_name,
@@ -444,9 +448,11 @@ export class MessageBus {
           .prepare(
             `UPDATE sessions
              SET project_alias = ?,
+                 client_type = COALESCE(?, client_type),
                  workspace_paths_json = ?,
                  cwd = ?,
                  model_name = COALESCE(?, model_name),
+                 role = COALESCE(?, role),
                  title = COALESCE(?, title),
                  live_run_state = COALESCE(?, live_run_state),
                  live_state_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE live_state_updated_at END,
@@ -459,9 +465,11 @@ export class MessageBus {
           )
           .run(
             alias,
+            input.client_type ?? null,
             pathsJson,
             cwd,
             input.model_name ?? null,
+            input.role ?? null,
             input.title ?? null,
             input.live_run_state ?? null,
             input.live_run_state ?? null,
@@ -475,21 +483,24 @@ export class MessageBus {
           );
       } else {
         const isSub = input.is_subagent ? 1 : 0;
+        const clientType = input.client_type?.trim() || "antigravity";
         this.db
           .prepare(
             `INSERT INTO sessions (
-              conversation_id, project_alias, workspace_paths_json, cwd, model_name,
+              conversation_id, project_alias, client_type, workspace_paths_json, cwd, model_name,
               role, topics_json, accept_incoming, is_subagent, parent_conversation_id,
               is_archived, title, live_run_state, live_state_updated_at,
               identity_injected_at, started_at, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, '[]', ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?)`,
           )
           .run(
             input.conversation_id,
             alias,
+            clientType,
             pathsJson,
             cwd,
             input.model_name ?? null,
+            input.role ?? null,
             isSub ? 0 : 1,
             isSub,
             input.parent_conversation_id ?? null,
@@ -503,6 +514,7 @@ export class MessageBus {
         this.audit.log("session_registered", {
           conversation_id: input.conversation_id,
           project_alias: alias,
+          client_type: clientType,
           is_subagent: Boolean(input.is_subagent),
         });
       }
@@ -1160,12 +1172,14 @@ export class MessageBus {
     workspacePaths: string[],
     cwd?: string,
     modelName?: string | null,
+    clientType?: string,
   ): PreInvocationCheckResult {
     const session = this.registerOrTouchSession({
       conversation_id: conversationId,
       workspace_paths: workspacePaths,
       cwd,
       model_name: modelName,
+      client_type: clientType,
     });
 
     const now = new Date().toISOString();

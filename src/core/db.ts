@@ -169,6 +169,13 @@ const MIGRATIONS: Migration[] = [
       END;
     `,
   },
+  {
+    version: 5,
+    name: "session_client_type",
+    sql: `
+      ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT 'antigravity';
+    `,
+  },
 ];
 
 export function openBusDatabase(
