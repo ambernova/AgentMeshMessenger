@@ -1,12 +1,14 @@
 {
-  "name": "agy-inter-project-messenger",
-  "version": "0.1.0",
-  "description": "Local-first inter-project messaging plugin for Google Antigravity",
+  "name": "agent-mesh-messenger",
+  "version": "0.2.0",
+  "license": "MIT",
+  "description": "AgentMeshMessenger — Local-first cross-agent message bus (Antigravity, Claude Code, Codex, MCP) with lifecycle hooks, governance gates, Unified Inbox, and Analytics",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
   },
   "bin": {
+    "agent-mesh-messenger": "./dist/cli.mjs",
     "agy-messenger": "./dist/cli.mjs"
   },
   "scripts": {
@@ -14,6 +16,7 @@
     "typecheck": "tsc --noEmit",
     "test": "pnpm run build && node --test --test-concurrency=1 dist/tests/*.test.mjs",
     "install:plugin": "pnpm run build && node dist/cli.mjs install",
+    "install:all": "pnpm run build && node dist/cli.mjs install --client all",
     "install:sidecar": "pnpm run build && node dist/cli.mjs install-sidecar"
   },
   "dependencies": {

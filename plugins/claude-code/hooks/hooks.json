@@ -1,0 +1,25 @@
+{
+  "description": "Auto-register Claude Code sessions and inject unread inter-project messages on session start and prompt submit.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook-claude.mjs\""
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook-claude.mjs\""
+          }
+        ]
+      }
+    ]
+  }
+}

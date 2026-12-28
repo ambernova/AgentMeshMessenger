@@ -69,7 +69,7 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
       const readRes = await client.readResource({ uri: "ui://agy-messenger/inbox.html" });
       const html = (readRes.contents[0] as { text?: string })?.text ?? "";
       assert.ok(html.includes("<!DOCTYPE html>"));
-      assert.ok(html.includes("Inter-Project Messenger"));
+      assert.ok(html.includes("AgentMeshMessenger"));
       assert.ok(Buffer.byteLength(html, "utf8") < 10 * 1024 * 1024);
 
       // 2. Verify entrypoint tool metadata & `{}` launch safety (no held bodies leaked to trajectory)

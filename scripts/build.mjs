@@ -32,6 +32,7 @@ const entrypoints = [
   { in: join(rootDir, "src/hooks/session-start.ts"), out: join(distDir, "hook-session-start.mjs") },
   { in: join(rootDir, "src/hooks/pre-invocation.ts"), out: join(distDir, "hook-pre-invocation.mjs") },
   { in: join(rootDir, "src/hooks/claude-hook.ts"), out: join(distDir, "hook-claude.mjs") },
+  { in: join(rootDir, "src/hooks/codex-hook.ts"), out: join(distDir, "hook-codex.mjs") },
   { in: join(rootDir, "src/router/daemon.ts"), out: join(distDir, "router.mjs") },
   { in: join(rootDir, "src/cli/index.ts"), out: join(distDir, "cli.mjs") },
 ];
@@ -100,31 +101,147 @@ if (existsSync(uiEntry) && existsSync(uiCssPath) && existsSync(uiTemplatePath)) 
   writeFileSync(join(distDir, "inbox.html"), html, "utf8");
 }
 
-// Assemble self-contained plugin bundle under dist/plugin/
-const pluginSrcDir = join(rootDir, "plugin");
-if (existsSync(pluginSrcDir)) {
-  rmSync(pluginDistDir, { recursive: true, force: true });
-  cpSync(pluginSrcDir, pluginDistDir, { recursive: true, force: true });
-  mkdirSync(pluginBinDir, { recursive: true });
-  for (const binFile of ["mcp-server.mjs", "hook-session-start.mjs", "hook-pre-invocation.mjs", "hook-claude.mjs", "router.mjs", "cli.mjs"]) {
+function copyBinFiles(destBinDir, binFiles) {
+  mkdirSync(destBinDir, { recursive: true });
+  for (const binFile of binFiles) {
     const src = join(distDir, binFile);
     if (existsSync(src)) {
-      const dest = join(pluginBinDir, binFile);
+      const dest = join(destBinDir, binFile);
       cpSync(src, dest, { force: true });
       chmodSync(dest, 0o755);
     }
   }
   const inboxHtmlSrc = join(distDir, "inbox.html");
   if (existsSync(inboxHtmlSrc)) {
-    cpSync(inboxHtmlSrc, join(pluginBinDir, "inbox.html"), { force: true });
+    cpSync(inboxHtmlSrc, join(destBinDir, "inbox.html"), { force: true });
   }
-  // Also expose executable `agy-messenger` command in plugin bin/ (auto-added to PATH)
+  // Expose both `agent-mesh-messenger` and backward-compatible `agy-messenger` executables
   const cliSrc = join(distDir, "cli.mjs");
   if (existsSync(cliSrc)) {
-    const cliNamed = join(pluginBinDir, "agy-messenger");
-    cpSync(cliSrc, cliNamed, { force: true });
-    chmodSync(cliNamed, 0o755);
+    for (const alias of ["agent-mesh-messenger", "agy-messenger"]) {
+      const cliNamed = join(destBinDir, alias);
+      cpSync(cliSrc, cliNamed, { force: true });
+      chmodSync(cliNamed, 0o755);
+    }
   }
 }
+
+const allPluginsDistDir = join(distDir, "plugins");
+rmSync(allPluginsDistDir, { recursive: true, force: true });
+mkdirSync(allPluginsDistDir, { recursive: true });
+
+// 1. Antigravity plugin bundle (dist/plugin/ + dist/plugins/antigravity/)
+const pluginSrcDir = join(rootDir, "plugin");
+if (existsSync(pluginSrcDir)) {
+  rmSync(pluginDistDir, { recursive: true, force: true });
+  cpSync(pluginSrcDir, pluginDistDir, { recursive: true, force: true });
+  copyBinFiles(pluginBinDir, [
+    "mcp-server.mjs",
+    "hook-session-start.mjs",
+    "hook-pre-invocation.mjs",
+    "hook-claude.mjs",
+    "hook-codex.mjs",
+    "router.mjs",
+    "cli.mjs",
+  ]);
+  cpSync(pluginDistDir, join(allPluginsDistDir, "antigravity"), {
+    recursive: true,
+    force: true,
+  });
+}
+
+// 2. Claude Code native plugin bundle (dist/plugins/claude-code/)
+const claudeSrcDir = join(rootDir, "plugins", "claude-code");
+if (existsSync(claudeSrcDir)) {
+  const claudeDistDir = join(allPluginsDistDir, "claude-code");
+  cpSync(claudeSrcDir, claudeDistDir, { recursive: true, force: true });
+  copyBinFiles(join(claudeDistDir, "bin"), [
+    "mcp-server.mjs",
+    "hook-claude.mjs",
+    "cli.mjs",
+  ]);
+}
+
+// 3. OpenAI Codex CLI native plugin bundle (dist/plugins/codex/)
+const codexSrcDir = join(rootDir, "plugins", "codex");
+if (existsSync(codexSrcDir)) {
+  const codexDistDir = join(allPluginsDistDir, "codex");
+  cpSync(codexSrcDir, codexDistDir, { recursive: true, force: true });
+  copyBinFiles(join(codexDistDir, "bin"), [
+    "mcp-server.mjs",
+    "hook-codex.mjs",
+    "cli.mjs",
+  ]);
+}
+
+// 4. Local marketplace catalogs for `claude plugin marketplace add` & `codex plugin marketplace add`
+const claudeMktDir = join(allPluginsDistDir, "claude-marketplace");
+mkdirSync(join(claudeMktDir, ".claude-plugin"), { recursive: true });
+cpSync(
+  join(allPluginsDistDir, "claude-code"),
+  join(claudeMktDir, "plugins", "agent-mesh-messenger"),
+  { recursive: true, force: true },
+);
+writeFileSync(
+  join(claudeMktDir, ".claude-plugin", "marketplace.json"),
+  `${JSON.stringify(
+    {
+      name: "agent-mesh-messenger-local",
+      description:
+        "Local marketplace for AgentMeshMessenger — cross-agent local message bus for Antigravity, Claude Code, and Codex.",
+      owner: {
+        name: "AgentMeshMessenger Contributors",
+      },
+      plugins: [
+        {
+          name: "agent-mesh-messenger",
+          source: "./plugins/agent-mesh-messenger",
+          description:
+            "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
+          version: "0.2.0",
+        },
+      ],
+    },
+    null,
+    2,
+  )}\n`,
+  "utf8",
+);
+
+const codexMktDir = join(allPluginsDistDir, "codex-marketplace");
+mkdirSync(join(codexMktDir, ".agents", "plugins"), { recursive: true });
+cpSync(
+  join(allPluginsDistDir, "codex"),
+  join(codexMktDir, "plugins", "agent-mesh-messenger"),
+  { recursive: true, force: true },
+);
+writeFileSync(
+  join(codexMktDir, ".agents", "plugins", "marketplace.json"),
+  `${JSON.stringify(
+    {
+      name: "agent-mesh-messenger-local",
+      interface: {
+        displayName: "AgentMeshMessenger Local",
+      },
+      plugins: [
+        {
+          name: "agent-mesh-messenger",
+          source: {
+            source: "local",
+            path: "./plugins/agent-mesh-messenger",
+          },
+          policy: {
+            installation: "AVAILABLE",
+            authentication: "ON_INSTALL",
+          },
+          category: "productivity",
+        },
+      ],
+    },
+    null,
+    2,
+  )}\n`,
+  "utf8",
+);
 
 console.log("Build completed successfully.");

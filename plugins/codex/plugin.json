@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "name": "agent-mesh-messenger",
+  "version": "0.2.0",
+  "license": "MIT",
+  "description": "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down agent MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "AgentMeshMessenger",
+        "shortDescription": "Cross-agent local message bus for Antigravity, Claude Code, and Codex."
+      },
+      "mcp_servers": "mcp.json",
+      "hooks": "hooks.toml"
+    }
+  }
+}

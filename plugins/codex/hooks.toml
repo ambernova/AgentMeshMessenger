@@ -1,0 +1,13 @@
+[SessionStart]
+[[SessionStart.matchers]]
+  [[SessionStart.matchers.handlers]]
+  name = "agent-mesh-session-start"
+  run = "node ./bin/hook-codex.mjs"
+  fail_on_error = false
+
+[UserPromptSubmit]
+[[UserPromptSubmit.matchers]]
+  [[UserPromptSubmit.matchers.handlers]]
+  name = "agent-mesh-prompt-submit"
+  run = "node ./bin/hook-codex.mjs"
+  fail_on_error = false

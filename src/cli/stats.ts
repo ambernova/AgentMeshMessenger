@@ -46,7 +46,7 @@ export function formatTerminalAnalytics(
 
   const scope = report.filters.project ? `project=${report.filters.project}` : "all projects";
   const archTag = report.filters.include_archived ? "incl. archived" : "active only";
-  lines.push(`agy-messenger analytics — ${periodLabel} (${scope}, ${archTag})`);
+  lines.push(`AgentMeshMessenger analytics — ${periodLabel} (${scope}, ${archTag})`);
   lines.push("=".repeat(76));
 
   // Executive KPIs

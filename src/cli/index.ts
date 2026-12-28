@@ -64,16 +64,16 @@ function getStringFlag(flags: Record<string, string | boolean>, key: string): st
 }
 
 function printHelp(): void {
-  console.log(`agy-messenger — Owner CLI for Antigravity Inter-Project Messenger
+  console.log(`AgentMeshMessenger (agent-mesh-messenger / agy-messenger) — Local-first cross-agent message bus
 
 Usage:
-  agy-messenger <command> [options]
+  agent-mesh-messenger <command> [options]
 
 Commands:
-  init [--force]                      Initialize ~/.config/agy-messenger config, policy & DB
+  init [--force]                      Initialize config, policy & SQLite WAL bus
   status                              Show bus status, session count, unread & held counts
   projects [--group <name>]           List all configured & active projects (including empty ones)
-  sessions [--project <alias>]        List registered Antigravity sessions
+  sessions [--project <alias>]        List registered sessions (Antigravity, Claude Code, Codex, MCP)
   inbox [--project <alias>] [--since <ISO>] [--until <ISO>] [--all]
                                       Inspect inbox messages (owner view includes held_owner)
   read <MSG-ID | THR-ID>              Read full thread history (owner view, unredacted)
@@ -89,13 +89,14 @@ Commands:
                                       Print locked-down agent-only MCP config snippet for external AI clients
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
-  install [--target <dir>] [--symlink] Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger (copies by default so UI logo assets resolve cleanly)
-  install-sidecar [--target <dir>]     Install Phase 2 active push router sidecar into ~/.gemini/config/sidecars/agy-messenger-router
+  install [--client antigravity|claude|codex|all] [--target <dir>] [--symlink]
+                                      Install built native plugin bundle(s) for Antigravity, Claude Code, and/or Codex
+  install-sidecar [--target <dir>]     Install Antigravity active push router sidecar
   push-once                           Run a single push-router tick against pending push deliveries
   sync-sessions                       Sync live runState/titles from ConversationService & hide subagent children
 
 Global Options:
-  --data-dir <path>                   Override canonical data directory (or set AGY_MESSENGER_HOME)
+  --data-dir <path>                   Override canonical data directory (or set AGENT_MESH_HOME / AGY_MESSENGER_HOME)
   --json                              Output machine-readable JSON
 `);
 }
@@ -162,26 +163,58 @@ function runInit(dataDir: string | undefined, force: boolean, asJson: boolean): 
   }
 }
 
-function runInstall(flags: Record<string, string | boolean>, asJson: boolean): void {
-  const scriptDir = dirname(resolve(process.argv[1] ?? "."));
-  // Expect built plugin bundle at <dist>/plugin
-  const sourceCandidates = [
-    join(scriptDir, "plugin"),
-    resolve(scriptDir, "..", "dist", "plugin"),
-  ];
-  const pluginSrc = sourceCandidates.find((p) => existsSync(join(p, "plugin.json")));
+type InstallClientTarget = "antigravity" | "claude" | "codex";
+
+function installSinglePlugin(
+  client: InstallClientTarget,
+  scriptDir: string,
+  targetFlag: string | undefined,
+  useSymlink: boolean,
+): { client: InstallClientTarget; mode: string; source: string; target: string; note: string } {
+  const candidatesByClient: Record<InstallClientTarget, { paths: string[]; marker: string; defaultTarget: string; note: string }> = {
+    antigravity: {
+      paths: [
+        join(scriptDir, "plugins", "antigravity"),
+        join(scriptDir, "plugin"),
+        resolve(scriptDir, "..", "dist", "plugins", "antigravity"),
+        resolve(scriptDir, "..", "dist", "plugin"),
+      ],
+      marker: "plugin.json",
+      defaultTarget: join(homedir(), ".gemini", "config", "plugins", "agy-messenger"),
+      note: "Antigravity auto-discovers ~/.gemini/config/plugins/agy-messenger/ without editing config.json.",
+    },
+    claude: {
+      paths: [
+        join(scriptDir, "plugins", "claude-code"),
+        resolve(scriptDir, "..", "dist", "plugins", "claude-code"),
+      ],
+      marker: join(".claude-plugin", "plugin.json"),
+      defaultTarget: join(homedir(), ".claude", "plugins", "agent-mesh-messenger"),
+      note: "Load in Claude Code with `claude --plugin-dir ~/.claude/plugins/agent-mesh-messenger` or add the local marketplace via `claude plugin marketplace add`.",
+    },
+    codex: {
+      paths: [
+        join(scriptDir, "plugins", "codex"),
+        resolve(scriptDir, "..", "dist", "plugins", "codex"),
+      ],
+      marker: "plugin.json",
+      defaultTarget: join(homedir(), ".codex", "plugins", "agent-mesh-messenger"),
+      note: "Use with Codex CLI via `codex plugin marketplace add <repo>/dist/plugins/codex-marketplace` or `agent-mesh-messenger setup-client codex`.",
+    },
+  };
+
+  const spec = candidatesByClient[client];
+  const pluginSrc = spec.paths.find((p) => existsSync(join(p, spec.marker)));
   if (!pluginSrc) {
     throw new BusError(
       "PLUGIN_BUILD_MISSING",
-      "Built plugin bundle not found. Run `pnpm run build` first.",
+      `Built ${client} plugin bundle not found. Run \`pnpm run build\` first.`,
     );
   }
 
-  const targetFlag = getStringFlag(flags, "target");
   const targetDir = targetFlag
     ? resolve(expandTilde(targetFlag))
-    : join(homedir(), ".gemini", "config", "plugins", "agy-messenger");
-  const useSymlink = Boolean(flags.symlink) && !Boolean(flags.copy);
+    : spec.defaultTarget;
 
   mkdirSync(dirname(targetDir), { recursive: true });
 
@@ -199,14 +232,63 @@ function runInstall(flags: Record<string, string | boolean>, asJson: boolean): v
     cpSync(pluginSrc, targetDir, { recursive: true });
   }
 
-  const mode = useSymlink ? "symlinked" : "copied";
-  if (asJson) {
-    console.log(JSON.stringify({ mode, source: pluginSrc, target: targetDir }, null, 2));
+  return {
+    client,
+    mode: useSymlink ? "symlinked" : "copied",
+    source: pluginSrc,
+    target: targetDir,
+    note: spec.note,
+  };
+}
+
+function runInstall(flags: Record<string, string | boolean>, asJson: boolean): void {
+  const scriptDir = dirname(resolve(process.argv[1] ?? "."));
+  const clientFlag = (getStringFlag(flags, "client") ?? "antigravity").trim().toLowerCase();
+  const targetFlag = getStringFlag(flags, "target");
+  const useSymlink = Boolean(flags.symlink) && !Boolean(flags.copy);
+
+  let clients: InstallClientTarget[];
+  if (clientFlag === "all") {
+    clients = ["antigravity", "claude", "codex"];
+  } else if (clientFlag === "antigravity" || clientFlag === "agy") {
+    clients = ["antigravity"];
+  } else if (clientFlag === "claude" || clientFlag === "claude-code") {
+    clients = ["claude"];
+  } else if (clientFlag === "codex" || clientFlag === "codex-cli") {
+    clients = ["codex"];
   } else {
-    console.log(`Installed agy-messenger plugin (${mode}):`);
-    console.log(`  Source: ${pluginSrc}`);
-    console.log(`  Target: ${targetDir}`);
-    console.log("  Note:   Antigravity auto-discovers ~/.gemini/config/plugins/agy-messenger/ without editing config.json.");
+    throw new BusError(
+      "INVALID_INPUT",
+      `Unknown --client '${clientFlag}'. Use antigravity, claude, codex, or all.`,
+    );
+  }
+
+  if (clients.length > 1 && targetFlag) {
+    throw new BusError(
+      "INVALID_INPUT",
+      "--target cannot be combined with --client all.",
+    );
+  }
+
+  const results = clients.map((c) =>
+    installSinglePlugin(c, scriptDir, targetFlag, useSymlink),
+  );
+
+  if (asJson) {
+    console.log(
+      JSON.stringify(
+        results.length === 1 ? results[0] : { installed: results },
+        null,
+        2,
+      ),
+    );
+  } else {
+    for (const r of results) {
+      console.log(`Installed AgentMeshMessenger ${r.client} plugin (${r.mode}):`);
+      console.log(`  Source: ${r.source}`);
+      console.log(`  Target: ${r.target}`);
+      console.log(`  Note:   ${r.note}`);
+    }
   }
 }
 
@@ -364,7 +446,7 @@ async function runUiServer(
   if (asJson) {
     console.log(JSON.stringify({ url: handle.url, port: handle.port }));
   } else {
-    console.log(`Inter-Project Messenger UI running at ${handle.url}`);
+    console.log(`AgentMeshMessenger UI running at ${handle.url}`);
     console.log("  Bound to loopback only (127.0.0.1) with per-session CSRF token.");
     console.log("  Press Ctrl+C to stop.");
   }

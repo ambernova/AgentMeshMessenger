@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agent-mesh": {
+      "command": "node",
+      "args": [
+        "./bin/mcp-server.mjs",
+        "--client",
+        "codex"
+      ]
+    }
+  }
+}

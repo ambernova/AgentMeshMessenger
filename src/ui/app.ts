@@ -1402,7 +1402,7 @@ function render(): void {
 
   let tabBody = "";
   if (!state.snapshot) {
-    tabBody = `<div class="empty">Loading Inter-Project Messenger state...</div>`;
+    tabBody = `<div class="empty">Loading AgentMeshMessenger state...</div>`;
   } else if (state.tab === "inbox") {
     tabBody = renderInboxTab();
   } else if (state.tab === "approvals") {
@@ -1429,8 +1429,8 @@ function render(): void {
   root.innerHTML = `
     <div class="topbar">
       <div class="brand">
-        <div class="brand-mark">IM</div>
-        <div class="brand-title">Inter-Project Messenger</div>
+        <div class="brand-mark">AM</div>
+        <div class="brand-title">AgentMeshMessenger</div>
       </div>
       <div class="topbar-actions">
         ${

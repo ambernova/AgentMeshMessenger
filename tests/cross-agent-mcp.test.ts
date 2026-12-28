@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -13,6 +13,7 @@ import { PushRouterEngine } from "../src/router/engine.js";
 const distDir = resolve(process.cwd(), "dist");
 const mcpServerBin = join(distDir, "mcp-server.mjs");
 const claudeHookBin = join(distDir, "hook-claude.mjs");
+const codexHookBin = join(distDir, "hook-codex.mjs");
 const cliBin = join(distDir, "cli.mjs");
 
 describe("Cross-Agent MCP Support (Claude Code / Codex <-> Antigravity)", () => {
@@ -251,5 +252,91 @@ describe("Cross-Agent MCP Support (Claude Code / Codex <-> Antigravity)", () => 
     assert.equal(parsedCodex.agent_only, true);
     assert.ok(parsedCodex.args.includes("--client"));
     assert.ok(parsedCodex.args.includes("codex"));
+  });
+
+  it("builds and installs valid tri-platform native plugin bundles (Antigravity, Claude Code, Codex) and runs Codex hook", () => {
+    // 1. Verify Codex hook injects unread messages and registers client_type: "codex"
+    const bus = new MessageBus(tempHome);
+    bus.registerOrTouchSession({
+      conversation_id: "conv-agy-b",
+      workspace_paths: ["/ws/repo-b"],
+    });
+    const m = bus.sendMessage({
+      conversation_id: "conv-agy-b",
+      to_project: "repo-a",
+      topic: "hook-for-codex",
+      status: "OPEN",
+      body: "Hello Codex from Antigravity!",
+    });
+    bus.close();
+
+    const codexHook = spawnSync(
+      process.execPath,
+      [codexHookBin, "--data-dir", tempHome],
+      {
+        input: JSON.stringify({
+          thread_id: "cdx999",
+          cwd: "/ws/repo-a",
+          hook_event_name: "SessionStart",
+        }),
+        encoding: "utf8",
+      },
+    );
+    assert.equal(codexHook.status, 0, codexHook.stderr);
+    const out = JSON.parse(codexHook.stdout) as {
+      hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+    };
+    assert.equal(out.hookSpecificOutput?.hookEventName, "SessionStart");
+    assert.ok(out.hookSpecificOutput?.additionalContext?.includes(m.message.id));
+
+    const verifyBus = new MessageBus(tempHome);
+    const codexSess = verifyBus.getSession("codex-cdx999");
+    assert.ok(codexSess);
+    assert.equal(codexSess.client_type, "codex");
+    verifyBus.close();
+
+    // 2. Verify all 3 built plugin bundles + marketplaces exist
+    assert.ok(existsSync(join(distDir, "plugins", "antigravity", "plugin.json")));
+    assert.ok(
+      existsSync(join(distDir, "plugins", "claude-code", ".claude-plugin", "plugin.json")),
+    );
+    assert.ok(existsSync(join(distDir, "plugins", "claude-code", "hooks", "hooks.json")));
+    assert.ok(existsSync(join(distDir, "plugins", "claude-code", ".mcp.json")));
+    assert.ok(existsSync(join(distDir, "plugins", "codex", "plugin.json")));
+    assert.ok(existsSync(join(distDir, "plugins", "codex", "mcp.json")));
+    assert.ok(existsSync(join(distDir, "plugins", "codex", "hooks.toml")));
+    assert.ok(
+      existsSync(
+        join(distDir, "plugins", "claude-marketplace", ".claude-plugin", "marketplace.json"),
+      ),
+    );
+    assert.ok(
+      existsSync(
+        join(distDir, "plugins", "codex-marketplace", ".agents", "plugins", "marketplace.json"),
+      ),
+    );
+
+    // 3. Install Claude and Codex bundles to temp target directories
+    const claudeTarget = join(tempHome, "inst-claude");
+    const codexTarget = join(tempHome, "inst-codex");
+    const instClaude = spawnSync(
+      process.execPath,
+      [cliBin, "install", "--client", "claude", "--target", claudeTarget, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(instClaude.status, 0, instClaude.stderr);
+    assert.ok(existsSync(join(claudeTarget, ".claude-plugin", "plugin.json")));
+    assert.ok(existsSync(join(claudeTarget, "bin", "agent-mesh-messenger")));
+
+    const instCodex = spawnSync(
+      process.execPath,
+      [cliBin, "install", "--client", "codex", "--target", codexTarget, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(instCodex.status, 0, instCodex.stderr);
+    const codexManifest = JSON.parse(
+      readFileSync(join(codexTarget, "plugin.json"), "utf8"),
+    ) as { name: string };
+    assert.equal(codexManifest.name, "agent-mesh-messenger");
   });
 });

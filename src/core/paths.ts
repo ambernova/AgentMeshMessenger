@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -15,11 +15,23 @@ export function resolveMessengerHome(explicitDir?: string): string {
   if (explicitDir && explicitDir.trim().length > 0) {
     return resolve(expandTilde(explicitDir.trim()));
   }
-  const envHome = process.env.AGY_MESSENGER_HOME;
-  if (envHome && envHome.trim().length > 0) {
-    return resolve(expandTilde(envHome.trim()));
+  const envMeshHome = process.env.AGENT_MESH_HOME;
+  if (envMeshHome && envMeshHome.trim().length > 0) {
+    return resolve(expandTilde(envMeshHome.trim()));
   }
-  return join(homedir(), ".config", "agy-messenger");
+  const envLegacyHome = process.env.AGY_MESSENGER_HOME;
+  if (envLegacyHome && envLegacyHome.trim().length > 0) {
+    return resolve(expandTilde(envLegacyHome.trim()));
+  }
+  const primaryDir = join(homedir(), ".config", "agent-mesh-messenger");
+  const legacyDir = join(homedir(), ".config", "agy-messenger");
+  if (existsSync(primaryDir)) {
+    return primaryDir;
+  }
+  if (existsSync(legacyDir)) {
+    return legacyDir;
+  }
+  return primaryDir;
 }
 
 export function expandTilde(inputPath: string): string {

@@ -77,7 +77,7 @@ describe("CLI Analytics (`stats`) & Standalone Loopback Web UI (`ui`)", () => {
       { encoding: "utf8" },
     );
     assert.equal(textRun.status, 0, textRun.stderr);
-    assert.ok(textRun.stdout.includes("agy-messenger analytics — All Time"));
+    assert.ok(textRun.stdout.includes("AgentMeshMessenger analytics — All Time"));
     assert.ok(textRun.stdout.includes("Messages by Project"));
     assert.ok(textRun.stdout.includes("Workflow Latency by Project"));
     assert.ok(textRun.stdout.includes("cli-stats-workflow"));
@@ -122,7 +122,7 @@ describe("CLI Analytics (`stats`) & Standalone Loopback Web UI (`ui`)", () => {
     assert.equal(htmlRes.status, 200);
     assert.equal(htmlRes.headers["X-Frame-Options"], "DENY");
     assert.ok(htmlRes.body.includes(`name="agy-standalone-token" content="${token}"`));
-    assert.ok(htmlRes.body.includes("Inter-Project Messenger"));
+    assert.ok(htmlRes.body.includes("AgentMeshMessenger"));
 
     // 2. Missing token rejected with 403
     const noToken = await handle({
