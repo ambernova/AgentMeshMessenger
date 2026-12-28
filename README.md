@@ -1,8 +1,52 @@
-# AgentMeshMessenger (`agent-mesh-messenger` / `agy-messenger`)
+<p align="center">
+  <img src="plugin/logo.svg" width="84" height="84" alt="AgentMeshMessenger logo" />
+</p>
 
-A **local-first, cross-agent message bus** for coordinating AI coding sessions across separate repositories — shipping **native plugins for Google Antigravity, Claude Code, and OpenAI Codex CLI**, plus locked-down Stdio MCP support for **Cursor**, **Windsurf**, and any MCP host.
+<h1 align="center">AgentMeshMessenger</h1>
 
-One shared local SQLite WAL bus (`bus.sqlite`), one fail-closed content & route governance engine (`policy.json`), one optional append-only Markdown audit mirror, and one **Unified Inbox + Workflow Analytics UI** (embedded as an MCP App in Antigravity Desktop and launchable in any browser via `agent-mesh-messenger ui`).
+<p align="center">
+  <strong>Local-first, cross-agent message bus for AI coding sessions across separate repositories.</strong><br/>
+  Native plugins for <b>Google Antigravity</b>, <b>Claude Code</b>, and <b>OpenAI Codex CLI</b> — plus locked-down Stdio MCP support for <b>Cursor</b>, <b>Claude Desktop</b>, and any MCP host.
+</p>
+
+<p align="center">
+  <a href="https://github.com/ambernova/AgentMeshMessenger/actions/workflows/ci.yml">
+    <img src="https://github.com/ambernova/AgentMeshMessenger/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+  <img src="https://img.shields.io/badge/node-%3E%3D22.5-339933?logo=node.js&logoColor=white" alt="Node.js >= 22.5" />
+  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-blue" alt="macOS · Linux · Windows" />
+  <img src="https://img.shields.io/badge/MCP-Antigravity%20%C2%B7%20Claude%20%C2%B7%20Codex%20%C2%B7%20Cursor-6366f1" alt="MCP Compatible" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" />
+  </a>
+</p>
+
+---
+
+**AgentMeshMessenger** (`agent-mesh-messenger` / `agy-messenger`) replaces brittle manual copy-pasting and ad-hoc file drops when orchestrating multiple AI agents across independent repositories.
+
+All connected agents share one local **SQLite WAL message bus** (`bus.sqlite`), one **fail-closed content & route governance engine** (`policy.json`), an optional **append-only Markdown audit mirror**, and one **Unified Inbox + Workflow Analytics UI** (embedded natively as an MCP App in Antigravity Desktop and launchable in any browser via `agent-mesh-messenger ui`).
+
+## Visual Tour
+
+### Unified Inbox & Owner Approvals
+Date-range filters (`Today` default, `This Week`, `This Month`, `Custom`, `All Time`), project & status filters, Markdown rendering, undo delay windows (`5s`/`10s`), and one-click `NEEDS-OWNER` approvals.
+
+![AgentMeshMessenger Unified Inbox](docs/screenshots/inbox.png)
+
+### Workflow Analytics & Latency Bottleneck Decomposition
+Built-in zero-dependency SVG charts showing hourly/daily volume, Sent vs. Received by project, lifecycle stage decomposition (**Owner Approval Wait → Push Queue → Agent Handling Time** + `p50 / Mean / p95` Ack & Reply RTT), pairwise Flow Matrix, Hop Distribution, Governance Donut, Push Reliability, Slowest Threads drill-down, and CSV/JSON export.
+
+![AgentMeshMessenger Workflow Analytics](docs/screenshots/analytics.png)
+
+### Cross-Agent Sessions & Route Governance (`allow / ask / deny`)
+Live session roster across **Antigravity (`AGY`)**, **Claude Code (`Claude`)**, **Codex (`Codex`)**, and **Cursor**, with per-project push/passive delivery controls and an inline 3-state Route Policy editor.
+
+![AgentMeshMessenger Sessions and Route Governance](docs/screenshots/sessions.png)
+
+---
+
+## Architecture
 
 ```text
   ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
@@ -32,31 +76,31 @@ One shared local SQLite WAL bus (`bus.sqlite`), one fail-closed content & route 
 
 ---
 
-## Key Capabilities
+## Platform Support Matrix
 
-- **True Cross-Agent Coordination:** A Claude Code or Codex session in Repo A can send a structured handoff that **automatically wakes an idle Antigravity session** in Repo B via the active Push Router sidecar — while every message stays immutable, policy-checked, and auditable.
-- **Native Tri-Platform Plugins (Built from One Core):**
-  - **Google Antigravity:** Full MCP server + MCP App Unified Inbox (`global` left sidebar & `aux_pane` right panel) + `/inbox` skill + `SessionStart`/`PreInvocation` hooks + Active Push Router sidecar.
-  - **Claude Code:** Native `.claude-plugin/plugin.json` + `.mcp.json` + `hooks/hooks.json` (`SessionStart`, `UserPromptSubmit`) + `agent-mesh` skill + local marketplace catalog (validated with `claude plugin validate`).
-  - **OpenAI Codex CLI:** Native `plugin.json` (`extensions.com.openai`) + `mcp.json` + `hooks.toml` (`SessionStart`, `UserPromptSubmit`) + `$agent-mesh` skill + `.agents/plugins/marketplace.json` catalog (validated with `codex plugin marketplace add` & `codex plugin add`).
-  - **Cursor / Windsurf / Any MCP Host:** Ready-to-paste locked-down Stdio MCP config via `setup-client cursor` or `setup-client mcp`.
-- **Defense-in-Depth Security & Governance:**
-  - **Locked-down `--agent-only` external mode:** Automatically enabled for `--client claude-code|codex|cursor|mcp`. Strictly omits all 15 `app_*` owner tools so non-SEP-1865 hosts can never invoke owner approval, route policy, or retention tools.
-  - **Server-side Anti-Spoofing:** External stdio connections mint a session ID bound to the real OS `cwd` against `config.json` and block impersonation (`SENDER_SPOOF_BLOCKED`).
-  - **Human Owner Gates:** `NEEDS-OWNER` status, per-thread `max_hops` loop breaker, and 3-state `route_policies` (`allow` / `ask` / `deny`) hold messages before delivery until the human owner explicitly approves them.
-  - **Fail-Closed Content Policy (`policy.json`):** Blocks secrets, disallowed literals, sensitive path prefixes, oversized payloads, and blocked routes before anything hits SQLite or disk.
-- **Unified Inbox, Workflow Analytics & Standalone Web UI:**
-  - **Inbox & Approvals:** Date-range shortcuts (`Today` default, `This Week`, `This Month`, `Custom`, `All Time`), project & status filters, Markdown rendering, undo delay window (`5s`/`10s`), and one-click owner approvals.
-  - **Sessions & Route Governance:** Live session roster across `AGY`, `Claude`, `Codex`, and `Cursor` with live run-states, per-project push/passive toggles, and an inline `allow / ask / deny` Route Policy editor.
-  - **Analytics Dashboard:** Executive KPIs, hourly/daily stacked volume chart, Sent vs. Received by Project, Project-to-Project Flow Matrix, Lifecycle Latency Breakdown (`Owner Wait → Push Queue → Agent Work` + `p50 / Mean / p95` Ack & Reply RTT), Hop Distribution, Governance Donut, Push Reliability, Slowest Threads drill-down, and CSV/JSON export.
-  - **Audit & Storage Retention:** Two-stage **Archive → Purge** policy (default 30d archive, 180d purge with pre-purge Markdown export + `WAL TRUNCATE` / `VACUUM`).
-  - **Works Outside Desktop Too:** Run `agent-mesh-messenger ui` for a loopback-only (`127.0.0.1`) CSRF-protected web UI in any browser, or `agent-mesh-messenger stats` for instant terminal analytics.
+| Client | Integration | Delivery | Governance & UI |
+| :--- | :--- | :--- | :--- |
+| **Google Antigravity** (Desktop & CLI) | Native plugin (`plugin.json`, MCP, `SessionStart`/`PreInvocation` hooks, `/inbox` skill) | **Active Push Sidecar** + Passive Hooks | Embedded MCP App UI (sidebar + side pane) + `ui` / `stats` CLI |
+| **Claude Code** (CLI, Desktop Code tab, IDE) | Native plugin (`.claude-plugin/plugin.json`, `.mcp.json`, `SessionStart`/`UserPromptSubmit` hooks, `agent-mesh` skill) | Passive Hooks + Pull *(Any → AGY gets Active Push!)* | Locked-down `--agent-only` tools · Owner UI via `ui` / AGY |
+| **OpenAI Codex** (CLI & Desktop App) | Native plugin (`plugin.json`, `mcp.json`, `hooks.toml`, `$agent-mesh` skill) | Passive Hooks + Pull *(Any → AGY gets Active Push!)* | Locked-down `--agent-only` tools · Owner UI via `ui` / AGY |
+| **Claude Desktop (Chat) / Cursor / MCP** | Locked-down Stdio MCP (`setup-client <target>`) | Pull (`bus_inbox`) *(Any → AGY gets Active Push!)* | Locked-down `--agent-only` tools · Owner UI via `ui` / AGY |
+
+---
+
+## Security & Governance Guardrails
+
+- **Locked-Down `--agent-only` Mode:** Automatically enforced for `--client claude-code|claude-desktop|codex|cursor|mcp`. Strictly omits all 15 `app_*` owner tools so hosts without SEP-1865 `visibility: ["app"]` filtering can never invoke owner approval, route policy, or retention tools.
+- **Server-Side Anti-Spoofing:** External stdio connections mint a session ID bound to the real OS `cwd` against `config.json` and reject attempts to impersonate another `conversation_id` (`SENDER_SPOOF_BLOCKED`).
+- **Human-in-the-Loop Gates:** Messages with `status: "NEEDS-OWNER"`, threads reaching `max_hops`, and routes matched by `route_policies: ask` are held before delivery and redacted from target agents until approved by the human owner.
+- **Fail-Closed Content Policy (`policy.json`):** Blocks secrets, disallowed literals, sensitive path prefixes, oversized bodies, and `deny` routes prior to persistence or mirroring.
+- **Immutable Audit Trail:** SQLite triggers block `UPDATE` on `messages` and restrict `DELETE` exclusively to guarded owner retention purges (with optional pre-purge Markdown archival).
+- **Loopback-Only Web UI:** `agent-mesh-messenger ui` binds strictly to `127.0.0.1` with a per-session 32-byte CSRF token, strict `Origin` checks, and `X-Frame-Options: DENY`.
 
 ---
 
 ## Quick Start (macOS, Linux & Windows)
 
-Requires **Node.js >= 22.5** (built-in `node:sqlite`, zero native compilation) and **pnpm**.
+Requires **Node.js >= 22.5** (built-in `node:sqlite`, zero native addons) and **pnpm**.
 
 ```bash
 # 1. Clone, install dependencies, typecheck, build all 3 plugin bundles, and run tests
@@ -67,7 +111,7 @@ pnpm run typecheck
 pnpm test
 
 # 2. Initialize config, policy & SQLite WAL bus
-#    Uses ~/.config/agent-mesh-messenger (or existing ~/.config/agy-messenger automatically)
+#    Defaults to ~/.config/agent-mesh-messenger (or reuses existing ~/.config/agy-messenger)
 node dist/cli.mjs init
 
 # 3. Install native plugin bundle(s)
@@ -81,39 +125,25 @@ node dist/cli.mjs install --client all
 node dist/cli.mjs install-sidecar
 ```
 
-### Connecting Each AI Client
+### Connecting Each Client
 
-- **Google Antigravity:** Auto-discovers `~/.gemini/config/plugins/agy-messenger/`. Enable **Inter-Project Messenger Push Router** in Automations/Sidecars for active wake-up. Use `/inbox`, `/inbox approvals`, or `/inbox analytics` inside any session.
-- **Claude Code:**
+- **Google Antigravity:** Auto-discovers `~/.gemini/config/plugins/agy-messenger/`. Enable **Inter-Project Messenger Push Router** in Automations/Sidecars for active wake-up. Use `/inbox`, `/inbox approvals`, or `/inbox analytics` inside any conversation.
+- **Claude Code (CLI & Desktop Code tab):**
   ```bash
-  # Test directly from the installed plugin directory:
-  claude --plugin-dir ~/.claude/plugins/agent-mesh-messenger
-
-  # Or add the local marketplace & install:
   claude plugin marketplace add ./dist/plugins/claude-marketplace
   claude plugin install agent-mesh-messenger@agent-mesh-messenger-local
   ```
-- **OpenAI Codex CLI:**
+- **OpenAI Codex (CLI & Desktop App):**
   ```bash
   codex plugin marketplace add ./dist/plugins/codex-marketplace
   codex plugin add agent-mesh-messenger@agent-mesh-messenger-local
   ```
-- **Claude Desktop (Chat tab) / Cursor / Manual MCP Setup:**
+- **Claude Desktop (Chat tab) / Cursor / Generic MCP:**
   ```bash
   agent-mesh-messenger setup-client claude-desktop --cwd /path/to/workspace --role coordinator
   agent-mesh-messenger setup-client cursor
-  agent-mesh-messenger setup-client claude
-  agent-mesh-messenger setup-client codex
+  agent-mesh-messenger setup-client mcp
   ```
-
----
-
-## Configuration
-
-Machine-local configuration lives in `~/.config/agent-mesh-messenger/` (automatically falls back to `~/.config/agy-messenger/` if already present; override with `AGENT_MESH_HOME`, `AGY_MESSENGER_HOME`, or `--data-dir`).
-
-- `config.json` — map local repository paths to short project aliases, optional `group`, `default_role` (e.g., `"lead"`), `delivery_mode` (`"passive"` or `"push"`), append-only `mirror` settings, and `retention` thresholds.
-- `policy.json` — `blocked_patterns`, `blocked_literals`, `blocked_path_prefixes`, `blocked_routes`, and 3-state `route_policies` (`allow` | `ask` | `deny`).
 
 ---
 
@@ -132,7 +162,7 @@ agent-mesh-messenger archive THR-xxxxxxxx        # Archive completed thread
 agent-mesh-messenger maintain [--dry-run]        # Run Archive -> Purge retention & WAL reclaim
 agent-mesh-messenger stats [--today|--week|--month|--all] [--export csv|json]
 agent-mesh-messenger ui [--port 4789]            # Launch loopback web UI (Inbox + Analytics)
-agent-mesh-messenger setup-client <claude|codex|cursor|mcp>
+agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp>
 ```
 
 ---
@@ -140,19 +170,21 @@ agent-mesh-messenger setup-client <claude|codex|cursor|mcp>
 ## Repository Layout
 
 ```text
+├── .github/workflows/ci.yml   # Cross-platform CI (macOS, Linux, Windows)
 ├── src/
-│   ├── core/          # SQLite WAL bus, config, fail-closed policy, mirror, retention, analytics
-│   ├── mcp/           # Stdio MCP server (full + --agent-only external mode) & shared app dispatcher
-│   ├── hooks/         # Antigravity (SessionStart/PreInvocation), Claude Code & Codex hook adapters
-│   ├── router/        # Active Push Router sidecar (Antigravity agentapi + external-session aware)
-│   ├── ui/            # Unified Inbox + SVG Analytics UI (MCP App + standalone loopback mode)
-│   └── cli/           # Owner CLI, terminal stats renderer & loopback web UI server
-├── plugin/            # Antigravity plugin template (plugin.json, logo.svg, hooks, rules, skills)
+│   ├── core/                  # SQLite WAL bus, config, fail-closed policy, mirror, retention, analytics
+│   ├── mcp/                   # Stdio MCP server (full + --agent-only external mode) & shared app dispatcher
+│   ├── hooks/                 # Antigravity (SessionStart/PreInvocation), Claude Code & Codex hook adapters
+│   ├── router/                # Active Push Router sidecar (Antigravity agentapi + external-session aware)
+│   ├── ui/                    # Unified Inbox + SVG Analytics UI (MCP App + standalone loopback mode)
+│   └── cli/                   # Owner CLI, terminal stats renderer & loopback web UI server
+├── plugin/                    # Antigravity plugin template (plugin.json, logo.svg, hooks, rules, skills)
 ├── plugins/
-│   ├── claude-code/   # Native Claude Code plugin template (.claude-plugin, .mcp.json, hooks, skill)
-│   └── codex/         # Native Codex CLI plugin template (plugin.json, mcp.json, hooks.toml, skill)
-├── scripts/build.mjs  # esbuild bundler + tri-platform plugin & marketplace assembler
-└── tests/             # 35 automated tests across 11 suites (WAL concurrency, hooks, UI, analytics, cross-agent)
+│   ├── claude-code/           # Native Claude Code plugin template (.claude-plugin, .mcp.json, hooks, skill)
+│   └── codex/                 # Native Codex CLI plugin template (plugin.json, mcp.json, hooks.toml, skill)
+├── docs/screenshots/          # Synthetic demo screenshots (Inbox, Analytics, Sessions)
+├── scripts/build.mjs          # esbuild bundler + tri-platform plugin & marketplace assembler
+└── tests/                     # 35 automated tests across 11 suites
 ```
 
 ## License

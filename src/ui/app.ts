@@ -1174,7 +1174,7 @@ function renderSessionsTab(): string {
         </form>
       </div>
       <div>
-        <h3 class="section-title">Registered Antigravity Sessions (${sessions.length})</h3>
+        <h3 class="section-title">Registered Agent Sessions (${sessions.length})</h3>
         <div class="table-wrap">
           <table>
             <thead>
