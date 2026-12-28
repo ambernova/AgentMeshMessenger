@@ -331,4 +331,51 @@ describe("Orchestration Features (#1-#5) & Windows Cross-Platform Support", () =
       "my-new-tool",
     );
   });
+
+  it("syncSessionMetadata hides subagent children and syncs live session titles and run states", async () => {
+    const bus = new MessageBus(tempHome);
+    bus.registerOrTouchSession({ conversation_id: "top-lead", workspace_paths: ["/ws/repo-a"] });
+    bus.registerOrTouchSession({ conversation_id: "child-subagent", workspace_paths: ["/ws/repo-a"] });
+    assert.equal(bus.listSessions().length, 2);
+    bus.close();
+
+    const metaClient: AntigravityRuntimeClient = {
+      async getConversationRunState(id) {
+        return id === "top-lead" ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE";
+      },
+      async getConversationMetadata(id) {
+        if (id === "child-subagent") {
+          return {
+            runState: "RUN_STATE_IDLE",
+            parentConversationId: "top-lead",
+            title: null,
+            archived: false,
+          };
+        }
+        return {
+          runState: "RUN_STATE_RUNNING",
+          parentConversationId: null,
+          title: "Repo A Lead Session",
+          archived: false,
+        };
+      },
+      async sendMessage() {},
+      async createConversation() {
+        return "spawned-1";
+      },
+    };
+
+    const engine = new PushRouterEngine({ homeDir: tempHome, client: metaClient });
+    const synced = await engine.syncSessionMetadata();
+    assert.equal(synced.checked, 2);
+    assert.equal(synced.subagents_hidden, 1);
+
+    const verify = new MessageBus(tempHome);
+    const visible = verify.listSessions();
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0]?.conversation_id, "top-lead");
+    assert.equal(visible[0]?.title, "Repo A Lead Session");
+    assert.equal(visible[0]?.live_run_state, "RUN_STATE_RUNNING");
+    verify.close();
+  });
 });

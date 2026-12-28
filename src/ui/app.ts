@@ -63,6 +63,7 @@ interface MessageWithDelivery {
 interface SessionWithState {
   conversation_id: string;
   project_alias: string;
+  title: string | null;
   role: string | null;
   topics: string[];
   accept_incoming: boolean;
@@ -684,7 +685,7 @@ function renderSessionsTab(): string {
 
   const rows =
     sessions.length === 0
-      ? `<tr><td colspan="6" class="empty">No registered sessions yet.</td></tr>`
+      ? `<tr><td colspan="7" class="empty">No registered sessions yet.</td></tr>`
       : sessions
           .map((s) => {
             const dotClass =
@@ -705,6 +706,7 @@ function renderSessionsTab(): string {
             return `
               <tr>
                 <td><b>${esc(s.project_alias)}</b></td>
+                <td>${s.title ? esc(s.title) : `<span style="color:var(--fg-3)">Untitled</span>`}</td>
                 <td><span class="dot ${dotClass}"></span><span class="mono">${stateLabel}</span></td>
                 <td>${s.role ? `<span class="badge">${esc(s.role)}</span>` : `<span style="color:var(--fg-3)">-</span>`}</td>
                 <td>
@@ -736,6 +738,7 @@ function renderSessionsTab(): string {
             <thead>
               <tr>
                 <th>Project</th>
+                <th>Session</th>
                 <th>Live State</th>
                 <th>Role</th>
                 <th>Conversation ID</th>

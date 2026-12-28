@@ -114,6 +114,12 @@ export interface SessionRecord {
   role: string | null;
   topics: string[];
   accept_incoming: boolean;
+  is_subagent: boolean;
+  parent_conversation_id: string | null;
+  is_archived: boolean;
+  title: string | null;
+  live_run_state: string | null;
+  live_state_updated_at: string | null;
   identity_injected_at: string | null;
   started_at: string;
   last_seen_at: string;

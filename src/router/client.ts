@@ -14,8 +14,16 @@ export interface SendPushOptions {
   asUser?: boolean;
 }
 
+export interface ConversationMetadata {
+  runState: ConversationRunState;
+  parentConversationId: string | null;
+  title: string | null;
+  archived: boolean;
+}
+
 export interface AntigravityRuntimeClient {
   getConversationRunState(conversationId: string): Promise<ConversationRunState>;
+  getConversationMetadata?(conversationId: string): Promise<ConversationMetadata>;
   sendMessage(
     conversationId: string,
     title: string,
@@ -46,12 +54,18 @@ export class LiveAntigravityClient implements AntigravityRuntimeClient {
     return { address, csrfToken };
   }
 
-  async getConversationRunState(
+  async getConversationMetadata(
     conversationId: string,
-  ): Promise<ConversationRunState> {
+    timeoutMs = 5000,
+  ): Promise<ConversationMetadata> {
     const ls = this.getLsConfig();
     if (!ls) {
-      return "UNAVAILABLE";
+      return {
+        runState: "UNAVAILABLE",
+        parentConversationId: null,
+        title: null,
+        archived: false,
+      };
     }
     try {
       const resp = await fetch(
@@ -64,36 +78,69 @@ export class LiveAntigravityClient implements AntigravityRuntimeClient {
             "x-antigravity-csrf-token": ls.csrfToken,
           },
           body: JSON.stringify({ conversationId }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(timeoutMs),
         },
       );
 
       if (resp.status === 404) {
-        return "NOT_FOUND";
+        return {
+          runState: "NOT_FOUND",
+          parentConversationId: null,
+          title: null,
+          archived: false,
+        };
       }
       if (!resp.ok) {
         const text = await resp.text().catch(() => "");
         if (text.toLowerCase().includes("not_found") || text.toLowerCase().includes("not found")) {
-          return "NOT_FOUND";
+          return {
+            runState: "NOT_FOUND",
+            parentConversationId: null,
+            title: null,
+            archived: false,
+          };
         }
-        return "UNAVAILABLE";
+        return {
+          runState: "UNAVAILABLE",
+          parentConversationId: null,
+          title: null,
+          archived: false,
+        };
       }
 
       const data = (await resp.json()) as {
-        state?: { runState?: string };
+        metadata?: { parentConversationId?: string };
+        annotations?: { title?: string; archived?: boolean };
+        state?: { runState?: string; summary?: string };
       };
-      const runState = data.state?.runState;
-      if (
-        runState === "RUN_STATE_IDLE" ||
-        runState === "RUN_STATE_RUNNING" ||
-        runState === "RUN_STATE_CANCELLING"
-      ) {
-        return runState;
-      }
-      return "RUN_STATE_IDLE";
+      const rawRunState = data.state?.runState;
+      const runState: ConversationRunState =
+        rawRunState === "RUN_STATE_IDLE" ||
+        rawRunState === "RUN_STATE_RUNNING" ||
+        rawRunState === "RUN_STATE_CANCELLING"
+          ? rawRunState
+          : "RUN_STATE_IDLE";
+      const parentConversationId = data.metadata?.parentConversationId?.trim() || null;
+      const rawTitle = data.annotations?.title?.trim() || data.state?.summary?.trim() || null;
+      const title = rawTitle ? rawTitle.slice(0, 120) : null;
+      const archived = Boolean(data.annotations?.archived);
+
+      return { runState, parentConversationId, title, archived };
     } catch {
-      return "UNAVAILABLE";
+      return {
+        runState: "UNAVAILABLE",
+        parentConversationId: null,
+        title: null,
+        archived: false,
+      };
     }
+  }
+
+  async getConversationRunState(
+    conversationId: string,
+  ): Promise<ConversationRunState> {
+    const meta = await this.getConversationMetadata(conversationId);
+    return meta.runState;
   }
 
   async sendMessage(

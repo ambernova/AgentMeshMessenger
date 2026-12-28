@@ -128,6 +128,18 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE deliveries ADD COLUMN cancelled_at TEXT;
     `,
   },
+  {
+    version: 3,
+    name: "session_runtime_metadata_and_subagent_filter",
+    sql: `
+      ALTER TABLE sessions ADD COLUMN is_subagent INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE sessions ADD COLUMN parent_conversation_id TEXT;
+      ALTER TABLE sessions ADD COLUMN title TEXT;
+      ALTER TABLE sessions ADD COLUMN live_run_state TEXT;
+      ALTER TABLE sessions ADD COLUMN live_state_updated_at TEXT;
+      ALTER TABLE sessions ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 export function openBusDatabase(

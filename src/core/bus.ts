@@ -45,6 +45,18 @@ export interface RegisterSessionInput {
   workspace_paths: string[];
   cwd?: string;
   model_name?: string | null;
+  title?: string | null;
+  live_run_state?: string | null;
+  is_subagent?: boolean;
+  parent_conversation_id?: string | null;
+}
+
+export interface SessionRuntimeMetadata {
+  title?: string | null;
+  live_run_state?: string | null;
+  is_subagent?: boolean;
+  parent_conversation_id?: string | null;
+  is_archived?: boolean;
 }
 
 export interface UpdateSessionInput {
@@ -211,6 +223,12 @@ interface SessionRow {
   role: string | null;
   topics_json: string;
   accept_incoming: number;
+  is_subagent: number;
+  parent_conversation_id: string | null;
+  is_archived: number;
+  title: string | null;
+  live_run_state: string | null;
+  live_state_updated_at: string | null;
   identity_injected_at: string | null;
   started_at: string;
   last_seen_at: string;
@@ -314,6 +332,12 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     role: row.role,
     topics: JSON.parse(row.topics_json) as string[],
     accept_incoming: row.accept_incoming !== 0,
+    is_subagent: row.is_subagent !== 0,
+    parent_conversation_id: row.parent_conversation_id ?? null,
+    is_archived: row.is_archived !== 0,
+    title: row.title ?? null,
+    live_run_state: row.live_run_state ?? null,
+    live_state_updated_at: row.live_state_updated_at ?? null,
     identity_injected_at: row.identity_injected_at,
     started_at: row.started_at,
     last_seen_at: row.last_seen_at,
@@ -409,6 +433,12 @@ export class MessageBus {
                  workspace_paths_json = ?,
                  cwd = ?,
                  model_name = COALESCE(?, model_name),
+                 title = COALESCE(?, title),
+                 live_run_state = COALESCE(?, live_run_state),
+                 live_state_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE live_state_updated_at END,
+                 is_subagent = CASE WHEN ? = 1 THEN 1 ELSE is_subagent END,
+                 parent_conversation_id = COALESCE(?, parent_conversation_id),
+                 accept_incoming = CASE WHEN ? = 1 THEN 0 ELSE accept_incoming END,
                  identity_injected_at = CASE WHEN ? = 1 THEN NULL ELSE identity_injected_at END,
                  last_seen_at = ?
              WHERE conversation_id = ?`,
@@ -418,23 +448,48 @@ export class MessageBus {
             pathsJson,
             cwd,
             input.model_name ?? null,
+            input.title ?? null,
+            input.live_run_state ?? null,
+            input.live_run_state ?? null,
+            now,
+            input.is_subagent ? 1 : 0,
+            input.parent_conversation_id ?? null,
+            input.is_subagent ? 1 : 0,
             aliasChanged ? 1 : 0,
             now,
             input.conversation_id,
           );
       } else {
+        const isSub = input.is_subagent ? 1 : 0;
         this.db
           .prepare(
             `INSERT INTO sessions (
               conversation_id, project_alias, workspace_paths_json, cwd, model_name,
-              role, topics_json, accept_incoming, identity_injected_at, started_at, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, '[]', 1, NULL, ?, ?)`,
+              role, topics_json, accept_incoming, is_subagent, parent_conversation_id,
+              is_archived, title, live_run_state, live_state_updated_at,
+              identity_injected_at, started_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, '[]', ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?)`,
           )
-          .run(input.conversation_id, alias, pathsJson, cwd, input.model_name ?? null, now, now);
+          .run(
+            input.conversation_id,
+            alias,
+            pathsJson,
+            cwd,
+            input.model_name ?? null,
+            isSub ? 0 : 1,
+            isSub,
+            input.parent_conversation_id ?? null,
+            input.title ?? null,
+            input.live_run_state ?? null,
+            input.live_run_state ? now : null,
+            now,
+            now,
+          );
 
         this.audit.log("session_registered", {
           conversation_id: input.conversation_id,
           project_alias: alias,
+          is_subagent: Boolean(input.is_subagent),
         });
       }
 
@@ -499,16 +554,60 @@ export class MessageBus {
     });
   }
 
-  listSessions(projectFilter?: string): SessionRecord[] {
-    const rows = projectFilter
-      ? (this.db
-          .prepare(
-            "SELECT * FROM sessions WHERE project_alias = ? ORDER BY last_seen_at DESC",
-          )
-          .all(projectFilter) as unknown as SessionRow[])
-      : (this.db
-          .prepare("SELECT * FROM sessions ORDER BY last_seen_at DESC")
-          .all() as unknown as SessionRow[]);
+  updateSessionRuntimeMetadata(
+    conversationId: string,
+    meta: SessionRuntimeMetadata,
+  ): void {
+    const now = new Date().toISOString();
+    withImmediateTransaction(this.db, () => {
+      const isSub = meta.is_subagent === true ? 1 : meta.is_subagent === false ? 0 : null;
+      const isArch = meta.is_archived === true ? 1 : meta.is_archived === false ? 0 : null;
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET title = COALESCE(?, title),
+               live_run_state = COALESCE(?, live_run_state),
+               live_state_updated_at = ?,
+               is_subagent = COALESCE(?, is_subagent),
+               parent_conversation_id = COALESCE(?, parent_conversation_id),
+               is_archived = COALESCE(?, is_archived),
+               accept_incoming = CASE WHEN COALESCE(?, is_subagent) = 1 OR COALESCE(?, is_archived) = 1 THEN 0 ELSE accept_incoming END
+           WHERE conversation_id = ?`,
+        )
+        .run(
+          meta.title ?? null,
+          meta.live_run_state ?? null,
+          now,
+          isSub,
+          meta.parent_conversation_id ?? null,
+          isArch,
+          isSub,
+          isArch,
+          conversationId,
+        );
+    });
+  }
+
+  listSessions(
+    projectFilter?: string,
+    options?: { includeSubagents?: boolean; includeArchived?: boolean },
+  ): SessionRecord[] {
+    const conditions: string[] = [];
+    const params: string[] = [];
+    if (projectFilter) {
+      conditions.push("project_alias = ?");
+      params.push(projectFilter);
+    }
+    if (!options?.includeSubagents) {
+      conditions.push("is_subagent = 0");
+    }
+    if (!options?.includeArchived) {
+      conditions.push("is_archived = 0");
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM sessions ${where} ORDER BY last_seen_at DESC`)
+      .all(...params) as unknown as SessionRow[];
     return rows.map(mapSessionRow);
   }
 

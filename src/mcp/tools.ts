@@ -543,14 +543,18 @@ export function createMessengerMcpServer(
           };
         });
 
-        // Probe live runState for up to 20 most recent sessions in parallel
+        // Probe live runState when LS env is present; otherwise use cached live_run_state synced by the sidecar
         const runtimeClient = new LiveAntigravityClient();
         const sessionsWithState = await Promise.all(
           base.sessions.map(async (s, idx) => {
-            const runState =
+            const probed =
               idx < 20
                 ? await runtimeClient.getConversationRunState(s.conversation_id)
                 : "UNAVAILABLE";
+            const runState =
+              probed !== "UNAVAILABLE"
+                ? probed
+                : s.live_run_state ?? "UNAVAILABLE";
             return {
               ...s,
               run_state: runState,

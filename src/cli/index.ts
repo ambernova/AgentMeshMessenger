@@ -79,6 +79,7 @@ Commands:
   install [--target <dir>] [--symlink] Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger (copies by default so UI logo assets resolve cleanly)
   install-sidecar [--target <dir>]     Install Phase 2 active push router sidecar into ~/.gemini/config/sidecars/agy-messenger-router
   push-once                           Run a single push-router tick against pending push deliveries
+  sync-sessions                       Sync live runState/titles from ConversationService & hide subagent children
 
 Global Options:
   --data-dir <path>                   Override canonical data directory (or set AGY_MESSENGER_HOME)
@@ -291,6 +292,16 @@ async function main(): Promise<void> {
         client: new LiveAntigravityClient(),
       });
       const outcome = await engine.tickOnce();
+      console.log(JSON.stringify(outcome, null, 2));
+      return;
+    }
+
+    if (command === "sync-sessions") {
+      const engine = new PushRouterEngine({
+        homeDir: dataDir,
+        client: new LiveAntigravityClient(),
+      });
+      const outcome = await engine.syncSessionMetadata();
       console.log(JSON.stringify(outcome, null, 2));
       return;
     }

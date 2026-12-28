@@ -63,6 +63,7 @@ export class PushRouterEngine {
   private debounceTimer: NodeJS.Timeout | null = null;
   private watcher: FSWatcher | null = null;
   private stopped = false;
+  private lastSessionSyncMs = 0;
 
   constructor(options: {
     homeDir?: string;
@@ -82,6 +83,45 @@ export class PushRouterEngine {
     const schedule = config.router.backoff_seconds;
     const idx = Math.min(Math.max(attempts, 0), schedule.length - 1);
     return schedule[idx] ?? 15;
+  }
+
+  /**
+   * Syncs live runState, title, archived status, and subagent classification
+   * from ConversationService into SQLite so the Inbox UI shows real states
+   * and child subagents are filtered out automatically.
+   */
+  async syncSessionMetadata(): Promise<{ checked: number; subagents_hidden: number; archived_hidden: number }> {
+    const result = { checked: 0, subagents_hidden: 0, archived_hidden: 0 };
+    if (!this.client.getConversationMetadata) {
+      return result;
+    }
+    const bus = new MessageBus(this.homeDir);
+    try {
+      const sessions = bus.listSessions(undefined, {
+        includeSubagents: false,
+        includeArchived: false,
+      });
+      for (const s of sessions) {
+        result.checked++;
+        const meta = await this.client.getConversationMetadata(s.conversation_id);
+        if (meta.runState === "UNAVAILABLE") {
+          continue;
+        }
+        const isSubagent = Boolean(meta.parentConversationId);
+        bus.updateSessionRuntimeMetadata(s.conversation_id, {
+          title: meta.title,
+          live_run_state: meta.runState,
+          is_subagent: isSubagent,
+          parent_conversation_id: meta.parentConversationId,
+          is_archived: meta.archived,
+        });
+        if (isSubagent) result.subagents_hidden++;
+        if (meta.archived) result.archived_hidden++;
+      }
+    } finally {
+      bus.close();
+    }
+    return result;
   }
 
   async tickOnce(nowIso = new Date().toISOString()): Promise<TickOutcome> {
@@ -129,9 +169,32 @@ export class PushRouterEngine {
         let sawUnavailable = false;
 
         for (const candidate of candidates) {
-          const runState = await this.client.getConversationRunState(
-            candidate.conversation_id,
-          );
+          const meta = this.client.getConversationMetadata
+            ? await this.client.getConversationMetadata(candidate.conversation_id)
+            : {
+                runState: await this.client.getConversationRunState(
+                  candidate.conversation_id,
+                ),
+                parentConversationId: null,
+                title: null,
+                archived: false,
+              };
+
+          if (meta.runState !== "UNAVAILABLE") {
+            const isSub = Boolean(meta.parentConversationId);
+            bus.updateSessionRuntimeMetadata(candidate.conversation_id, {
+              title: meta.title,
+              live_run_state: meta.runState,
+              is_subagent: isSub,
+              parent_conversation_id: meta.parentConversationId,
+              is_archived: meta.archived,
+            });
+            if (isSub || meta.archived) {
+              continue;
+            }
+          }
+
+          const runState = meta.runState;
 
           if (runState === "RUN_STATE_IDLE") {
             const envelope = formatPushEnvelope(
@@ -321,6 +384,11 @@ export class PushRouterEngine {
     this.runningTick = true;
     try {
       await this.tickOnce();
+      const nowMs = Date.now();
+      if (nowMs - this.lastSessionSyncMs >= 10_000) {
+        this.lastSessionSyncMs = nowMs;
+        await this.syncSessionMetadata();
+      }
     } catch (err) {
       this.log(`Tick error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
