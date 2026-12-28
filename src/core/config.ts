@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, posix, resolve, win32 } from "node:path";
 import { expandTilde } from "./paths.js";
 import type {
   AppConfig,
@@ -55,6 +55,14 @@ export function loadConfig(configPath: string): AppConfig {
         project_id: typeof proj.project_id === "string" ? proj.project_id : undefined,
         default_channel:
           typeof proj.default_channel === "string" ? proj.default_channel : undefined,
+        default_role:
+          typeof proj.default_role === "string" && proj.default_role.trim().length > 0
+            ? proj.default_role.trim()
+            : undefined,
+        group:
+          typeof proj.group === "string" && proj.group.trim().length > 0
+            ? proj.group.trim()
+            : undefined,
       };
     }
   }
@@ -111,12 +119,54 @@ export function loadConfig(configPath: string): AppConfig {
   };
 }
 
+export function isWindowsStylePath(inputPath: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(inputPath) || inputPath.startsWith("\\\\");
+}
+
+/**
+ * Cross-platform path normalizer supporting POSIX and Windows paths cleanly.
+ */
 export function normalizePath(inputPath: string): string {
-  const expanded = expandTilde(inputPath);
-  const resolved = resolve(expanded);
-  return resolved.length > 1 && resolved.endsWith("/")
-    ? resolved.slice(0, -1)
-    : resolved;
+  const expanded = expandTilde(inputPath.trim());
+  if (isWindowsStylePath(expanded)) {
+    const normalized = win32.normalize(expanded);
+    // Preserve drive roots like "C:\" while stripping trailing separators elsewhere
+    if (/^[a-zA-Z]:\\$/.test(normalized)) {
+      return normalized;
+    }
+    return normalized.replace(/[\\]+$/, "");
+  }
+  const resolved = process.platform === "win32" ? win32.resolve(expanded) : resolve(expanded);
+  if (/^[a-zA-Z]:\\$/.test(resolved) || resolved === "/") {
+    return resolved;
+  }
+  return resolved.replace(/[\\/]+$/, "");
+}
+
+export function isPathWithinPrefix(candidate: string, prefix: string): boolean {
+  const winMode =
+    process.platform === "win32" ||
+    isWindowsStylePath(candidate) ||
+    isWindowsStylePath(prefix);
+
+  if (winMode) {
+    const c = candidate.replace(/\//g, "\\").toLowerCase();
+    const p = prefix.replace(/\//g, "\\").toLowerCase();
+    if (c === p) return true;
+    const sepPrefix = p.endsWith("\\") ? p : `${p}\\`;
+    return c.startsWith(sepPrefix);
+  }
+
+  if (candidate === prefix) return true;
+  const sepPrefix = prefix.endsWith("/") ? prefix : `${prefix}/`;
+  return candidate.startsWith(sepPrefix);
+}
+
+function crossPlatformBasename(p: string): string {
+  if (isWindowsStylePath(p)) {
+    return win32.basename(p);
+  }
+  return p.includes("/") ? posix.basename(p) : basename(p);
 }
 
 export function slugifyAlias(name: string): string {
@@ -148,10 +198,7 @@ export function resolveProjectAlias(
   for (const candidate of candidates) {
     for (const [alias, proj] of Object.entries(config.projects)) {
       for (const prefix of proj.paths) {
-        if (
-          candidate === prefix ||
-          candidate.startsWith(`${prefix}/`)
-        ) {
+        if (isPathWithinPrefix(candidate, prefix)) {
           if (prefix.length > bestPrefixLen) {
             bestPrefixLen = prefix.length;
             bestAlias = alias;
@@ -169,7 +216,7 @@ export function resolveProjectAlias(
   if (!primary) {
     return "unknown";
   }
-  return slugifyAlias(basename(primary));
+  return slugifyAlias(crossPlatformBasename(primary));
 }
 
 export function resolveEffectiveDeliveryMode(

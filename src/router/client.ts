@@ -108,10 +108,24 @@ export class LiveAntigravityClient implements AntigravityRuntimeClient {
     }
     args.push(conversationId, content);
 
-    await execFileAsync(this.agentapiBin, args, {
-      timeout: 15000,
-      maxBuffer: 1024 * 1024,
-    });
+    try {
+      await execFileAsync(this.agentapiBin, args, {
+        timeout: 15000,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (process.platform === "win32" && code === "ENOENT" && !this.agentapiBin.endsWith(".exe")) {
+        await execFileAsync(`${this.agentapiBin}.exe`, args, {
+          timeout: 15000,
+          maxBuffer: 1024 * 1024,
+          windowsHide: true,
+        });
+        return;
+      }
+      throw err;
+    }
   }
 
   async createConversation(

@@ -90,7 +90,7 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
 
       // Verify all app_* tools strictly have visibility: ["app"]
       const appTools = tools.filter((t) => t.name.startsWith("app_"));
-      assert.equal(appTools.length, 7);
+      assert.equal(appTools.length, 8);
       for (const t of appTools) {
         assert.deepEqual(
           (t._meta?.ui as { visibility?: string[] })?.visibility,

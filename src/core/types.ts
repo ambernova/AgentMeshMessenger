@@ -28,6 +28,8 @@ export interface ProjectConfig {
   allow_spawn_conversation?: boolean;
   project_id?: string;
   default_channel?: string;
+  default_role?: string;
+  group?: string;
 }
 
 export interface MirrorConfig {
@@ -70,13 +72,24 @@ export interface RouteRule {
   reason?: string;
 }
 
+export type RoutePolicyAction = "allow" | "ask" | "deny";
+
+export interface RoutePolicyRule {
+  from: string;
+  to: string;
+  action: RoutePolicyAction;
+  reason?: string;
+}
+
 export interface PolicyConfig {
   max_body_bytes?: number;
   blocked_patterns?: BlockedPatternRule[];
   blocked_literals?: Array<string | { id?: string; category?: string; value: string; case_sensitive?: boolean; reason?: string }>;
   blocked_path_prefixes?: Array<string | { id?: string; category?: string; prefix: string; reason?: string }>;
   blocked_routes?: RouteRule[];
+  ask_routes?: RouteRule[];
   allowed_routes?: RouteRule[];
+  route_policies?: RoutePolicyRule[];
 }
 
 export interface PolicyViolation {
@@ -87,6 +100,8 @@ export interface PolicyViolation {
 
 export interface PolicyResult {
   allowed: boolean;
+  requires_owner_approval: boolean;
+  ask_reason: string | null;
   violations: PolicyViolation[];
 }
 
@@ -144,6 +159,55 @@ export interface DeliveryRecord {
   idempotency_key: string;
   attempts: number;
   next_attempt_at: string | null;
+  deliver_after: string | null;
+  notify_on_ack: boolean;
+  cancelled_at: string | null;
+  dispatched_at: string | null;
+  acked_at: string | null;
+  acked_by_conversation_id: string | null;
+  ack_note: string | null;
+  approved_at: string | null;
+  approved_by: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectDirectoryEntry {
+  alias: string;
+  configured: boolean;
+  group: string | null;
+  paths: string[];
+  project_id: string | null;
+  delivery_mode: EffectiveDeliveryMode;
+  allow_push: boolean;
+  allow_spawn_conversation: boolean;
+  default_role: string | null;
+  active_sessions_count: number;
+  roles: string[];
+  unread_count: number;
+  held_count: number;
+  last_seen_at: string | null;
+}
+
+export interface DeliveryStatusRecord {
+  message_id: string;
+  thread_id: string;
+  from_project: string;
+  to_project: string;
+  topic: string;
+  status: MessageStatus;
+  hop_count: number;
+  delivery_state: DeliveryState;
+  effective_mode: EffectiveDeliveryMode;
+  hold_reason: string | null;
+  target_conversation_id: string | null;
+  to_role: string | null;
+  attempts: number;
+  next_attempt_at: string | null;
+  deliver_after: string | null;
+  notify_on_ack: boolean;
+  cancelled_at: string | null;
   dispatched_at: string | null;
   acked_at: string | null;
   acked_by_conversation_id: string | null;

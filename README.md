@@ -40,9 +40,9 @@ agy-inter-project-messenger/
 └── tests/                           # Unit, policy, hook, MCP Stdio & WAL concurrency test suites
 ```
 
-## Quick Start (Phase 1)
+## Quick Start (macOS, Linux & Windows)
 
-Requires **Node.js >= 22.5** (built-in `node:sqlite`) and **pnpm**.
+Requires **Node.js >= 22.5** (built-in `node:sqlite`) and **pnpm**. Works across macOS, Linux, and Windows (native path normalization, `file:///` URIs, Windows `agentapi.exe` support, and copy-based plugin install with no admin symlink privileges required).
 
 ```bash
 # 1. Install dependencies, typecheck, build, and run tests
@@ -60,12 +60,19 @@ pnpm run install:plugin
 pnpm run install:sidecar
 ```
 
-Edit `~/.config/agy-messenger/config.json` to map your local repository paths to short project aliases (and optionally enable append-only Markdown mirroring), and `~/.config/agy-messenger/policy.json` to add any machine-local content-policy rules.
+Edit `~/.config/agy-messenger/config.json` (`%USERPROFILE%\.config\agy-messenger\config.json` on Windows, or override with `AGY_MESSENGER_HOME`) to map your local repository paths to short project aliases, set optional `default_role` (e.g. `"lead"`) and `group` labels, and optionally enable append-only Markdown mirroring. Configure machine-local rules (including 3-state `route_policies`: `allow` / `ask` / `deny`) in `policy.json`.
 
-### Owner CLI Commands
+### Slash Commands & Owner CLI
+
+Inside any Antigravity conversation:
+- `/inbox` — open the **Inter-Project Inbox** right side pane scoped to messages from and to the current project.
+- `/inbox approvals` — jump straight to pending `NEEDS-OWNER` / `MAX_HOPS` / `ROUTE_ASK_POLICY` approvals.
+
+From any terminal:
 
 ```bash
 node dist/cli.mjs status               # Sessions, unread count, and held NEEDS-OWNER items
+node dist/cli.mjs projects             # All configured & active projects (including empty ones)
 node dist/cli.mjs sessions             # Active Antigravity sessions across projects
 node dist/cli.mjs inbox                # Full owner inbox (including held messages)
 node dist/cli.mjs read MSG-0001        # Unredacted full thread view

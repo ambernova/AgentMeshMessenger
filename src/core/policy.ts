@@ -53,6 +53,8 @@ export function evaluatePolicy(
   if (loaded.loadError || !loaded.config) {
     return {
       allowed: false,
+      requires_owner_approval: false,
+      ask_reason: null,
       violations: [
         {
           rule_id: "policy-load-error",
@@ -65,6 +67,8 @@ export function evaluatePolicy(
 
   const policy = loaded.config;
   const violations: PolicyViolation[] = [];
+  let requiresOwnerApproval = false;
+  let askReason: string | null = null;
 
   // 1. Payload size check
   const maxBytes =
@@ -80,7 +84,8 @@ export function evaluatePolicy(
     });
   }
 
-  // 2. Route rules (blocked_routes & optional allowed_routes)
+  // 2. Route rules: blocked_routes (deny), route_policies (ordered allow/ask/deny),
+  //    ask_routes (hold for owner approval), and optional allowed_routes allowlist
   if (Array.isArray(policy.blocked_routes)) {
     for (let i = 0; i < policy.blocked_routes.length; i++) {
       const rule = policy.blocked_routes[i];
@@ -96,6 +101,51 @@ export function evaluatePolicy(
             rule.reason ??
             `Route from '${input.from_project}' to '${input.to_project}' is blocked by policy.`,
         });
+      }
+    }
+  }
+
+  if (Array.isArray(policy.route_policies)) {
+    for (let i = 0; i < policy.route_policies.length; i++) {
+      const rule = policy.route_policies[i];
+      if (!rule) continue;
+      if (
+        matchesProject(rule.from, input.from_project) &&
+        matchesProject(rule.to, input.to_project)
+      ) {
+        if (rule.action === "deny") {
+          violations.push({
+            rule_id: `route-policy-${i + 1}`,
+            category: "ROUTE_BLOCKED",
+            reason:
+              rule.reason ??
+              `Route from '${input.from_project}' to '${input.to_project}' is denied by route_policies.`,
+          });
+        } else if (rule.action === "ask") {
+          requiresOwnerApproval = true;
+          askReason =
+            rule.reason ??
+            `ROUTE_ASK_POLICY:${input.from_project}->${input.to_project}`;
+        }
+        // First matching ordered route_policy wins
+        break;
+      }
+    }
+  }
+
+  if (Array.isArray(policy.ask_routes)) {
+    for (const rule of policy.ask_routes) {
+      if (!rule) continue;
+      if (
+        matchesProject(rule.from, input.from_project) &&
+        matchesProject(rule.to, input.to_project)
+      ) {
+        requiresOwnerApproval = true;
+        askReason =
+          askReason ??
+          rule.reason ??
+          `ROUTE_ASK_POLICY:${input.from_project}->${input.to_project}`;
+        break;
       }
     }
   }
@@ -190,6 +240,8 @@ export function evaluatePolicy(
 
   return {
     allowed: violations.length === 0,
+    requires_owner_approval: violations.length === 0 && requiresOwnerApproval,
+    ask_reason: violations.length === 0 && requiresOwnerApproval ? askReason : null,
     violations,
   };
 }

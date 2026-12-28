@@ -14,13 +14,16 @@ description: >-
 
 All tools are served by the local `agy-messenger_bus` MCP server backed by a shared SQLite WAL database in `~/.config/agy-messenger/bus.sqlite` (or `$AGY_MESSENGER_HOME`).
 
-- **`bus_send`**: Persist an immutable message after synchronous content-policy validation. Requires your registered `conversation_id` (injected at session start).
-- **`bus_inbox`**: Query unread or historical messages for this project. Held (`NEEDS-OWNER` / `MAX_HOPS_EXCEEDED`) payloads are never shown to agents.
+- **`bus_send`**: Persist an immutable message after synchronous content-policy validation. Requires your registered `conversation_id` (injected at session start). Supports optional `notify_on_ack: true` for a non-looping completion receipt when the recipient calls `bus_ack`.
+- **`bus_inbox`**: Query unread or historical messages for this project. Held (`NEEDS-OWNER` / `MAX_HOPS_EXCEEDED` / `ROUTE_ASK_POLICY`) payloads are never shown to agents.
 - **`bus_read_thread`**: Read the full ordered history of a `thread_id` (`THR-...`) or `msg_id` (`MSG-...`).
-- **`bus_ack`**: Acknowledge message IDs once handled so they are cleared for the project.
+- **`bus_ack`**: Acknowledge message IDs once handled so they are cleared for the project (and emit a receipt if sender set `notify_on_ack: true`).
+- **`bus_delivery_status`**: Check honest end-to-end delivery state (`pending | held_owner | dispatched | acked | failed`, attempts, last error, ack note) for a specific `MSG-XXXX`.
+- **`bus_list_projects`**: Read-only discovery of all configured and active projects (including projects with 0 open sessions), their groups, `default_role`, and delivery modes.
 - **`bus_list_sessions`**: Discover active sessions across projects, their aliases, roles, topics, and last-seen times.
-- **`bus_register_session`**: Claim a `role` (e.g., `"release-pipeline"`), subscribe to `topics`, or set `accept_incoming: false`.
+- **`bus_register_session`**: Claim a `role` (e.g., `"lead"`, `"architect"`), subscribe to `topics`, or set `accept_incoming: false`.
 - **`bus_export_markdown`**: Export a thread or time window to append-only Markdown files.
+- **`bus_open_inbox`**: Open the interactive **Inter-Project Inbox** MCP App in the right side pane (also via `/inbox` or `/inbox approvals`).
 
 ## Status Lifecycle
 

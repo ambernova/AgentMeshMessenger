@@ -155,6 +155,11 @@ export function createMessengerMcpServer(
         .optional()
         .default("auto")
         .describe("Delivery preference: auto (default) | passive | push."),
+      notify_on_ack: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("When true, automatically sends a non-looping completion receipt back to the sender when the recipient calls bus_ack."),
     },
     async (args) => {
       try {
@@ -169,6 +174,7 @@ export function createMessengerMcpServer(
           hop_count: result.message.hop_count,
           delivery_state: result.delivery.state,
           effective_mode: result.delivery.effective_mode,
+          notify_on_ack: result.delivery.notify_on_ack,
           hold_reason: result.delivery.hold_reason,
           mirror_path: result.mirror_path,
           created_at: result.message.created_at,
@@ -294,6 +300,45 @@ export function createMessengerMcpServer(
       try {
         const sessions = withBus((bus) => bus.listSessions(args.project));
         return formatSuccess({ count: sessions.length, sessions });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "bus_list_projects",
+    "Read-only project discovery: list all configured and active projects (including projects with 0 open sessions), their aliases, groups, default_role, delivery_mode, active session counts, and unread/held counts.",
+    {
+      group: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional project group filter."),
+    },
+    async (args) => {
+      try {
+        const projects = withBus((bus) => bus.listProjects(args.group));
+        return formatSuccess({ count: projects.length, projects });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "bus_delivery_status",
+    "Inspect honest end-to-end delivery status for a specific message ID (state, attempts, next_attempt_at, dispatched_at, acked_at, ack_note, hold_reason, last_error).",
+    {
+      message_id: z
+        .string()
+        .min(1)
+        .describe("Message ID (e.g., MSG-0001)."),
+    },
+    async (args) => {
+      try {
+        const status = withBus((bus) => bus.getDeliveryStatus(args.message_id));
+        return formatSuccess(status);
       } catch (err) {
         return formatError(err);
       }
@@ -479,6 +524,8 @@ export function createMessengerMcpServer(
           const projects = Object.entries(cfg.projects)
             .map(([alias, proj]) => ({
               alias,
+              group: proj.group ?? null,
+              default_role: proj.default_role ?? null,
               delivery_mode: proj.delivery_mode ?? cfg.default_delivery_mode,
               allow_push: proj.allow_push !== false,
               allow_spawn_conversation: Boolean(proj.allow_spawn_conversation),
@@ -599,7 +646,7 @@ export function createMessengerMcpServer(
     "app_compose_message",
     {
       title: "Compose Owner Message",
-      description: "App-only: Send a message or thread reply originated by the human owner.",
+      description: "App-only: Send a message or thread reply originated by the human owner, with optional undo delay_seconds.",
       inputSchema: {
         to_project: z.string().min(1),
         topic: z.string().min(1).max(160),
@@ -610,6 +657,7 @@ export function createMessengerMcpServer(
         ref_id: z.string().min(1).optional(),
         to_conversation_id: z.string().min(1).optional(),
         to_role: z.string().min(1).optional(),
+        delay_seconds: z.number().int().min(0).max(60).optional().default(0),
       },
       _meta: APP_ONLY_META,
     },
@@ -623,8 +671,31 @@ export function createMessengerMcpServer(
           status: result.message.status,
           delivery_state: result.delivery.state,
           effective_mode: result.delivery.effective_mode,
+          deliver_after: result.delivery.deliver_after,
           mirror_path: result.mirror_path,
         });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_cancel_delayed_message",
+    {
+      title: "Cancel Delayed Owner Message",
+      description: "App-only: Undo/cancel a pending owner message during its delay window before delivery.",
+      inputSchema: {
+        message_id: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const result = withBus((bus) =>
+          bus.cancelDelayedMessage(args.message_id, "owner-ui"),
+        );
+        return formatSuccess(result);
       } catch (err) {
         return formatError(err);
       }

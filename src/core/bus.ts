@@ -17,11 +17,13 @@ import type {
   DeliveryMode,
   DeliveryRecord,
   DeliveryState,
+  DeliveryStatusRecord,
   EffectiveDeliveryMode,
   MessageRecord,
   MessageStatus,
   MessageWithDelivery,
   PolicyViolation,
+  ProjectDirectoryEntry,
   SessionRecord,
   ThreadRecord,
 } from "./types.js";
@@ -63,6 +65,7 @@ export interface SendMessageInput {
   to_conversation_id?: string;
   to_role?: string;
   delivery_mode?: DeliveryMode;
+  notify_on_ack?: boolean;
 }
 
 export interface SendMessageResult {
@@ -126,6 +129,7 @@ export interface AckResult {
   already_acked_ids: string[];
   not_found_ids: string[];
   held_ids: string[];
+  notification_message_ids: string[];
 }
 
 export interface PreInvocationCheckResult {
@@ -195,6 +199,7 @@ export interface OwnerComposeInput {
   to_conversation_id?: string;
   to_role?: string;
   delivery_mode?: DeliveryMode;
+  delay_seconds?: number;
 }
 
 interface SessionRow {
@@ -238,6 +243,9 @@ interface JoinedMessageRow {
   d_idempotency_key: string;
   d_attempts: number;
   d_next_attempt_at: string | null;
+  d_deliver_after: string | null;
+  d_notify_on_ack: number;
+  d_cancelled_at: string | null;
   d_dispatched_at: string | null;
   d_acked_at: string | null;
   d_acked_by_conversation_id: string | null;
@@ -278,6 +286,9 @@ const JOINED_SELECT = `
     d.idempotency_key AS d_idempotency_key,
     d.attempts AS d_attempts,
     d.next_attempt_at AS d_next_attempt_at,
+    d.deliver_after AS d_deliver_after,
+    d.notify_on_ack AS d_notify_on_ack,
+    d.cancelled_at AS d_cancelled_at,
     d.dispatched_at AS d_dispatched_at,
     d.acked_at AS d_acked_at,
     d.acked_by_conversation_id AS d_acked_by_conversation_id,
@@ -340,6 +351,9 @@ function mapJoinedRow(row: JoinedMessageRow): MessageWithDelivery {
       idempotency_key: row.d_idempotency_key,
       attempts: row.d_attempts,
       next_attempt_at: row.d_next_attempt_at,
+      deliver_after: row.d_deliver_after,
+      notify_on_ack: row.d_notify_on_ack !== 0,
+      cancelled_at: row.d_cancelled_at,
       dispatched_at: row.d_dispatched_at,
       acked_at: row.d_acked_at,
       acked_by_conversation_id: row.d_acked_by_conversation_id,
@@ -647,7 +661,7 @@ export class MessageBus {
           now,
         );
 
-      // Governance check: NEEDS-OWNER or hop_count >= max_hops => held_owner
+      // Governance check: NEEDS-OWNER, hop_count >= max_hops, or route ask policy => held_owner
       let deliveryState: DeliveryState = "pending";
       let holdReason: string | null = null;
       if (status === "NEEDS-OWNER") {
@@ -656,6 +670,9 @@ export class MessageBus {
       } else if (hopCount >= maxHops) {
         deliveryState = "held_owner";
         holdReason = "MAX_HOPS_EXCEEDED";
+      } else if (policyResult.requires_owner_approval) {
+        deliveryState = "held_owner";
+        holdReason = policyResult.ask_reason ?? "ROUTE_ASK_POLICY";
       }
 
       const deliveryId = `DLV-${randomUUID().slice(0, 8)}`;
@@ -666,9 +683,10 @@ export class MessageBus {
           `INSERT INTO deliveries (
             id, message_id, to_project, target_conversation_id, to_role,
             requested_mode, effective_mode, state, hold_reason, idempotency_key,
-            attempts, next_attempt_at, dispatched_at, acked_at, acked_by_conversation_id,
+            attempts, next_attempt_at, deliver_after, notify_on_ack, cancelled_at,
+            dispatched_at, acked_at, acked_by_conversation_id,
             ack_note, approved_at, approved_by, last_error, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
         )
         .run(
           deliveryId,
@@ -681,6 +699,7 @@ export class MessageBus {
           deliveryState,
           holdReason,
           idempotencyKey,
+          input.notify_on_ack ? 1 : 0,
           now,
           now,
         );
@@ -768,6 +787,10 @@ export class MessageBus {
     }
     if (query.unread_only !== false) {
       conditions.push("d.state != 'acked'");
+    }
+    if (!query.include_held_bodies) {
+      conditions.push("(d.deliver_after IS NULL OR d.deliver_after <= ?)");
+      params.push(new Date().toISOString());
     }
     if (query.conversation_id && !query.include_held_bodies) {
       conditions.push(
@@ -876,25 +899,27 @@ export class MessageBus {
     }
 
     const now = new Date().toISOString();
+    const config = this.getConfig();
     const acked_ids: string[] = [];
     const already_acked_ids: string[] = [];
     const not_found_ids: string[] = [];
     const held_ids: string[] = [];
+    const notification_message_ids: string[] = [];
 
     withImmediateTransaction(this.db, () => {
       for (const msgId of input.message_ids) {
-        const delivery = this.db
-          .prepare("SELECT message_id, state FROM deliveries WHERE message_id = ?")
-          .get(msgId) as { message_id: string; state: DeliveryState } | undefined;
-        if (!delivery) {
+        const joined = this.db
+          .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+          .get(msgId) as unknown as JoinedMessageRow | undefined;
+        if (!joined) {
           not_found_ids.push(msgId);
           continue;
         }
-        if (delivery.state === "held_owner") {
+        if (joined.d_state === "held_owner") {
           held_ids.push(msgId);
           continue;
         }
-        if (delivery.state === "acked") {
+        if (joined.d_state === "acked") {
           already_acked_ids.push(msgId);
           continue;
         }
@@ -906,6 +931,81 @@ export class MessageBus {
           )
           .run(now, input.conversation_id, input.note ?? null, now, msgId);
         acked_ids.push(msgId);
+
+        // Optional non-looping completion callback to original sender when notify_on_ack is set
+        if (
+          joined.d_notify_on_ack !== 0 &&
+          joined.m_from_project !== "owner" &&
+          joined.m_from_conversation_id !== "owner-ui" &&
+          joined.m_from_conversation_id !== input.conversation_id
+        ) {
+          const nextSeqRow = this.db
+            .prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages")
+            .get() as { next_seq: number };
+          const notifSeq = nextSeqRow.next_seq;
+          const notifMsgId = `MSG-${String(notifSeq).padStart(4, "0")}`;
+          const notifTopic = `ack:${joined.m_topic}`.slice(0, 160);
+          const notifBody = [
+            `Acknowledgment receipt for **${msgId}** (${joined.m_topic}).`,
+            `- Acknowledged by: \`${session.project_alias}\` (session \`${input.conversation_id}\`)`,
+            ...(input.note ? [`- Note: ${input.note}`] : []),
+          ].join("\n");
+          const notifEffectiveMode = resolveEffectiveDeliveryMode(
+            "auto",
+            joined.m_from_project,
+            config,
+          );
+          const notifDeliveryId = `DLV-${randomUUID().slice(0, 8)}`;
+          const notifIdemKey = `${notifMsgId}:${joined.m_from_project}:${joined.m_from_conversation_id}`;
+
+          this.db
+            .prepare(
+              `INSERT INTO messages (
+                seq, id, thread_id, ref_id, from_project, from_conversation_id,
+                to_project, to_conversation_id, to_role, topic, status, body, hop_count, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'AGREED', ?, 0, ?)`,
+            )
+            .run(
+              notifSeq,
+              notifMsgId,
+              joined.m_thread_id,
+              msgId,
+              session.project_alias,
+              input.conversation_id,
+              joined.m_from_project,
+              joined.m_from_conversation_id,
+              notifTopic,
+              notifBody,
+              now,
+            );
+
+          this.db
+            .prepare(
+              `INSERT INTO deliveries (
+                id, message_id, to_project, target_conversation_id, to_role,
+                requested_mode, effective_mode, state, hold_reason, idempotency_key,
+                attempts, next_attempt_at, deliver_after, notify_on_ack, cancelled_at,
+                dispatched_at, acked_at, acked_by_conversation_id,
+                ack_note, approved_at, approved_by, last_error, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, NULL, 'auto', ?, 'pending', NULL, ?, 0, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+            )
+            .run(
+              notifDeliveryId,
+              notifMsgId,
+              joined.m_from_project,
+              joined.m_from_conversation_id,
+              notifEffectiveMode,
+              notifIdemKey,
+              now,
+              now,
+            );
+
+          this.db
+            .prepare("UPDATE threads SET updated_at = ? WHERE thread_id = ?")
+            .run(now, joined.m_thread_id);
+
+          notification_message_ids.push(notifMsgId);
+        }
       }
     });
 
@@ -914,10 +1014,17 @@ export class MessageBus {
         conversation_id: input.conversation_id,
         project_alias: session.project_alias,
         message_ids: acked_ids,
+        notification_message_ids,
       });
     }
 
-    return { acked_ids, already_acked_ids, not_found_ids, held_ids };
+    return {
+      acked_ids,
+      already_acked_ids,
+      not_found_ids,
+      held_ids,
+      notification_message_ids,
+    };
   }
 
   /**
@@ -959,6 +1066,7 @@ export class MessageBus {
         : "d.to_role IS NULL";
       const deliverableParams: string[] = [
         session.project_alias,
+        now,
         conversationId,
         conversationId,
         conversationId,
@@ -972,6 +1080,7 @@ export class MessageBus {
           `${JOINED_SELECT}
            WHERE d.to_project = ?
              AND d.state IN ('pending', 'dispatched')
+             AND (d.deliver_after IS NULL OR d.deliver_after <= ?)
              AND (d.target_conversation_id IS NULL OR d.target_conversation_id = ?)
              AND m.from_conversation_id != ?
              AND NOT EXISTS (
@@ -1166,10 +1275,11 @@ export class MessageBus {
         `${JOINED_SELECT}
          WHERE d.effective_mode = 'push'
            AND d.state = 'pending'
+           AND (d.deliver_after IS NULL OR d.deliver_after <= ?)
            AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
          ORDER BY m.seq ASC`,
       )
-      .all(nowIso) as unknown as JoinedMessageRow[];
+      .all(nowIso, nowIso) as unknown as JoinedMessageRow[];
     return rows.map(mapJoinedRow);
   }
 
@@ -1183,9 +1293,10 @@ export class MessageBus {
   /**
    * Ordered candidate sessions for single-target active push:
    * 1. Explicit target_conversation_id (if routable and not sender)
-   * 2. Matching to_role (when specified), ordered by last_seen_at DESC
-   * 3. Matching subscribed topic, ordered by last_seen_at DESC
-   * 4. Most-recently-seen accept_incoming=true session in to_project (excluding sender)
+   * 2. Explicit to_role (when specified), ordered by last_seen_at DESC
+   * 3. Project's configured default_role (e.g. "lead"), ordered by last_seen_at DESC
+   * 4. Matching subscribed topic, ordered by last_seen_at DESC
+   * 5. Remaining accept_incoming=true sessions in to_project (excluding sender)
    */
   getPushCandidateSessions(item: MessageWithDelivery): SessionRecord[] {
     const sessions = this.listSessions(item.delivery.to_project).filter(
@@ -1203,13 +1314,24 @@ export class MessageBus {
       return sessions.filter((s) => s.role === item.delivery.to_role);
     }
 
-    const topicMatches = sessions.filter((s) =>
-      s.topics.includes(item.message.topic),
-    );
-    const nonTopicMatches = sessions.filter(
-      (s) => !s.topics.includes(item.message.topic),
-    );
-    return [...topicMatches, ...nonTopicMatches];
+    const defaultRole = this.getConfig().projects[item.delivery.to_project]?.default_role;
+    const ordered: SessionRecord[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (list: SessionRecord[]) => {
+      for (const s of list) {
+        if (!seen.has(s.conversation_id)) {
+          seen.add(s.conversation_id);
+          ordered.push(s);
+        }
+      }
+    };
+
+    if (defaultRole) {
+      pushUnique(sessions.filter((s) => s.role === defaultRole));
+    }
+    pushUnique(sessions.filter((s) => s.topics.includes(item.message.topic)));
+    pushUnique(sessions);
+    return ordered;
   }
 
   transitionDeliveryToHeld(messageId: string, holdReason: string): void {
@@ -1555,15 +1677,24 @@ export class MessageBus {
       const holdReason = status === "NEEDS-OWNER" ? "NEEDS_OWNER_STATUS" : null;
       const deliveryId = `DLV-${randomUUID().slice(0, 8)}`;
       const idempotencyKey = `${msgId}:${toProject}:${input.to_conversation_id ?? "*"}`;
+      const clampedDelay =
+        typeof input.delay_seconds === "number" && input.delay_seconds > 0
+          ? Math.min(Math.floor(input.delay_seconds), 60)
+          : 0;
+      const deliverAfter =
+        clampedDelay > 0 && deliveryState === "pending"
+          ? new Date(Date.now() + clampedDelay * 1000).toISOString()
+          : null;
 
       this.db
         .prepare(
           `INSERT INTO deliveries (
             id, message_id, to_project, target_conversation_id, to_role,
             requested_mode, effective_mode, state, hold_reason, idempotency_key,
-            attempts, next_attempt_at, dispatched_at, acked_at, acked_by_conversation_id,
+            attempts, next_attempt_at, deliver_after, notify_on_ack, cancelled_at,
+            dispatched_at, acked_at, acked_by_conversation_id,
             ack_note, approved_at, approved_by, last_error, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
         )
         .run(
           deliveryId,
@@ -1576,6 +1707,8 @@ export class MessageBus {
           deliveryState,
           holdReason,
           idempotencyKey,
+          deliverAfter,
+          deliverAfter,
           now,
           now,
         );
@@ -1668,5 +1801,153 @@ export class MessageBus {
       delivery_mode: mode,
     });
     return cfg;
+  }
+
+  /**
+   * Read-only project discovery (configured projects + any dynamic aliases in sessions),
+   * including empty projects with 0 open sessions.
+   */
+  listProjects(groupFilter?: string): ProjectDirectoryEntry[] {
+    const cfg = this.getConfig();
+    const sessions = this.listSessions();
+    const aliasSet = new Set<string>(Object.keys(cfg.projects));
+    for (const s of sessions) {
+      aliasSet.add(s.project_alias);
+    }
+
+    const countsRows = this.db
+      .prepare(
+        `SELECT to_project,
+                SUM(CASE WHEN state = 'held_owner' THEN 1 ELSE 0 END) AS held_count,
+                SUM(CASE WHEN state NOT IN ('acked', 'held_owner') THEN 1 ELSE 0 END) AS unread_count
+         FROM deliveries
+         GROUP BY to_project`,
+      )
+      .all() as Array<{ to_project: string; held_count: number; unread_count: number }>;
+    const countMap = new Map(countsRows.map((r) => [r.to_project, r]));
+
+    const entries: ProjectDirectoryEntry[] = [];
+    for (const alias of Array.from(aliasSet).sort()) {
+      const projCfg = cfg.projects[alias];
+      const group = projCfg?.group ?? null;
+      if (groupFilter && group !== groupFilter) {
+        continue;
+      }
+
+      const projSessions = sessions.filter((s) => s.project_alias === alias);
+      const roles = Array.from(
+        new Set(projSessions.map((s) => s.role).filter((r): r is string => Boolean(r))),
+      ).sort();
+      const counts = countMap.get(alias);
+
+      entries.push({
+        alias,
+        configured: Boolean(projCfg),
+        group,
+        paths: projCfg?.paths ?? [],
+        project_id: projCfg?.project_id ?? null,
+        delivery_mode: projCfg?.delivery_mode ?? cfg.default_delivery_mode,
+        allow_push: projCfg?.allow_push !== false,
+        allow_spawn_conversation: Boolean(projCfg?.allow_spawn_conversation),
+        default_role: projCfg?.default_role ?? null,
+        active_sessions_count: projSessions.length,
+        roles,
+        unread_count: counts?.unread_count ?? 0,
+        held_count: counts?.held_count ?? 0,
+        last_seen_at: projSessions[0]?.last_seen_at ?? null,
+      });
+    }
+
+    return entries;
+  }
+
+  getDeliveryStatus(messageId: string): DeliveryStatusRecord {
+    const joined = this.db
+      .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+      .get(messageId) as unknown as JoinedMessageRow | undefined;
+    if (!joined) {
+      throw new BusError("MESSAGE_NOT_FOUND", `Message '${messageId}' not found.`);
+    }
+    const item = mapJoinedRow(joined);
+    return {
+      message_id: item.message.id,
+      thread_id: item.message.thread_id,
+      from_project: item.message.from_project,
+      to_project: item.message.to_project,
+      topic: item.message.topic,
+      status: item.message.status,
+      hop_count: item.message.hop_count,
+      delivery_state: item.delivery.state,
+      effective_mode: item.delivery.effective_mode,
+      hold_reason: item.delivery.hold_reason,
+      target_conversation_id: item.delivery.target_conversation_id,
+      to_role: item.delivery.to_role,
+      attempts: item.delivery.attempts,
+      next_attempt_at: item.delivery.next_attempt_at,
+      deliver_after: item.delivery.deliver_after,
+      notify_on_ack: item.delivery.notify_on_ack,
+      cancelled_at: item.delivery.cancelled_at,
+      dispatched_at: item.delivery.dispatched_at,
+      acked_at: item.delivery.acked_at,
+      acked_by_conversation_id: item.delivery.acked_by_conversation_id,
+      ack_note: item.delivery.ack_note,
+      approved_at: item.delivery.approved_at,
+      approved_by: item.delivery.approved_by,
+      last_error: item.delivery.last_error,
+      created_at: item.delivery.created_at,
+      updated_at: item.delivery.updated_at,
+    };
+  }
+
+  /**
+   * OWNER-ONLY: Cancels a delayed message during its undo window before it is
+   * dispatched or acknowledged.
+   */
+  cancelDelayedMessage(
+    msgId: string,
+    cancelledBy = "owner-ui",
+  ): MessageWithDelivery {
+    const now = new Date().toISOString();
+    const result = withImmediateTransaction(this.db, () => {
+      const joined = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow | undefined;
+      if (!joined) {
+        throw new BusError("MESSAGE_NOT_FOUND", `Message '${msgId}' not found.`);
+      }
+      if (joined.d_state !== "pending") {
+        throw new BusError(
+          "ALREADY_DELIVERED",
+          `Message '${msgId}' is already in state '${joined.d_state}' and can no longer be cancelled.`,
+        );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'acked',
+               cancelled_at = ?,
+               hold_reason = 'CANCELLED_BY_OWNER',
+               acked_at = ?,
+               acked_by_conversation_id = ?,
+               ack_note = 'Cancelled during undo window',
+               next_attempt_at = NULL,
+               updated_at = ?
+           WHERE message_id = ? AND state = 'pending'`,
+        )
+        .run(now, now, cancelledBy, now, msgId);
+
+      const updated = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow;
+      return mapJoinedRow(updated);
+    });
+
+    this.audit.log("owner_message_cancelled", {
+      message_id: msgId,
+      thread_id: result.message.thread_id,
+      cancelled_by: cancelledBy,
+    });
+    return result;
   }
 }

@@ -69,6 +69,7 @@ Usage:
 Commands:
   init [--force]                      Initialize ~/.config/agy-messenger config, policy & DB
   status                              Show bus status, session count, unread & held counts
+  projects [--group <name>]           List all configured & active projects (including empty ones)
   sessions [--project <alias>]        List registered Antigravity sessions
   inbox [--project <alias>] [--all]   Inspect inbox messages (owner view includes held_owner)
   read <MSG-ID | THR-ID>              Read full thread history (owner view, unredacted)
@@ -179,7 +180,7 @@ function runInstall(flags: Record<string, string | boolean>, asJson: boolean): v
   }
 
   if (useSymlink) {
-    symlinkSync(pluginSrc, targetDir, "dir");
+    symlinkSync(pluginSrc, targetDir, process.platform === "win32" ? "junction" : "dir");
   } else {
     cpSync(pluginSrc, targetDir, { recursive: true });
   }
@@ -326,6 +327,25 @@ async function main(): Promise<void> {
             for (const h of summary.held_messages) {
               console.log(
                 `    - ${h.id} (${h.from_project} -> ${h.to_project}) [${h.status} / ${h.hold_reason}] "${h.topic}"`,
+              );
+            }
+          }
+          break;
+        }
+
+        case "projects": {
+          const group = getStringFlag(flags, "group");
+          const projects = bus.listProjects(group);
+          if (asJson) {
+            console.log(JSON.stringify({ count: projects.length, projects }, null, 2));
+          } else if (projects.length === 0) {
+            console.log("No projects configured or registered.");
+          } else {
+            for (const p of projects) {
+              const grp = p.group ? `[${p.group}] ` : "";
+              const defRole = p.default_role ? ` default_role=${p.default_role}` : "";
+              console.log(
+                `${(grp + p.alias).padEnd(26)} mode=${p.delivery_mode.padEnd(7)} sessions=${p.active_sessions_count} unread=${p.unread_count} held=${p.held_count}${defRole}`,
               );
             }
           }

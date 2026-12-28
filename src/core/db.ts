@@ -119,6 +119,15 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: "delivery_notifications_and_undo",
+    sql: `
+      ALTER TABLE deliveries ADD COLUMN deliver_after TEXT;
+      ALTER TABLE deliveries ADD COLUMN notify_on_ack INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE deliveries ADD COLUMN cancelled_at TEXT;
+    `,
+  },
 ];
 
 export function openBusDatabase(

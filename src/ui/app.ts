@@ -43,6 +43,8 @@ interface DeliveryRecord {
   state: string;
   effective_mode: string;
   hold_reason: string | null;
+  deliver_after: string | null;
+  cancelled_at: string | null;
   acked_at: string | null;
   acked_by_conversation_id: string | null;
   ack_note: string | null;
@@ -70,6 +72,8 @@ interface SessionWithState {
 
 interface ProjectSummary {
   alias: string;
+  group: string | null;
+  default_role: string | null;
   delivery_mode: string;
   allow_push: boolean;
   allow_spawn_conversation: boolean;
@@ -114,7 +118,7 @@ const state = {
   composeOpen: false,
   busy: false,
   canUpdateContext: false,
-  toast: null as { text: string; isError?: boolean } | null,
+  toast: null as { text: string; isError?: boolean; undoMsgId?: string } | null,
 };
 
 let toastTimer: number | null = null;
@@ -165,14 +169,26 @@ function relTime(iso: string | null | undefined): string {
   return new Date(t).toLocaleDateString();
 }
 
-function showToast(text: string, isError = false): void {
-  state.toast = { text, isError };
+function showToast(text: string, isError = false, undoMsgId?: string): void {
+  state.toast = { text, isError, undoMsgId };
   render();
   if (toastTimer) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    state.toast = null;
-    render();
-  }, 3500);
+  toastTimer = window.setTimeout(
+    () => {
+      state.toast = null;
+      render();
+    },
+    undoMsgId ? 9000 : 3500,
+  );
+}
+
+function toFileUri(filePath: string): string {
+  if (filePath.startsWith("file://")) return filePath;
+  const normalized = filePath.replace(/\\/g, "/");
+  if (/^[a-zA-Z]:\//.test(normalized)) {
+    return `file:///${encodeURI(normalized)}`;
+  }
+  return `file://${encodeURI(normalized.startsWith("/") ? normalized : `/${normalized}`)}`;
 }
 
 function parseToolJson<T>(result: unknown): T {
@@ -280,9 +296,19 @@ async function handleDismiss(msgId: string): Promise<void> {
   }
 }
 
+async function handleCancelDelayed(msgId: string): Promise<void> {
+  try {
+    await callAppTool("app_cancel_delayed_message", { message_id: msgId });
+    showToast(`Cancelled ${msgId} before delivery.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
 async function handleOpenMirrorFile(filePath: string): Promise<void> {
   try {
-    const uri = filePath.startsWith("file://") ? filePath : `file://${filePath}`;
+    const uri = toFileUri(filePath);
     const res = await app.request(
       {
         method: "com.google.antigravity/toggle-aux-pane",
@@ -437,6 +463,11 @@ function renderInboxTab(): string {
         const m = item.message;
         const d = item.delivery;
         const isHeld = d.state === "held_owner";
+        const isCancelled = Boolean(d.cancelled_at);
+        const remainingSec =
+          d.state === "pending" && d.deliver_after
+            ? Math.max(0, Math.ceil((Date.parse(d.deliver_after) - Date.now()) / 1000))
+            : 0;
         return `
           <div class="msg-card ${isHeld ? "held" : ""}">
             <div class="msg-head">
@@ -444,8 +475,13 @@ function renderInboxTab(): string {
                 <span class="mono">${esc(m.id)}</span>
                 <span>${esc(m.from_project)} &rarr; ${esc(m.to_project)}</span>
                 <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
-                <span class="badge state-${esc(d.state)}">${esc(d.state)}</span>
-                ${d.hold_reason ? `<span class="badge state-held_owner">${esc(d.hold_reason)}</span>` : ""}
+                ${
+                  isCancelled
+                    ? `<span class="badge state-failed">CANCELLED</span>`
+                    : `<span class="badge state-${esc(d.state)}">${esc(d.state)}</span>`
+                }
+                ${remainingSec > 0 ? `<span class="badge state-held_owner">sending in ${remainingSec}s</span>` : ""}
+                ${d.hold_reason && !isCancelled ? `<span class="badge state-held_owner">${esc(d.hold_reason)}</span>` : ""}
               </div>
               <span class="mono" style="color:var(--fg-2)">hop ${m.hop_count} &middot; ${esc(relTime(m.created_at))}</span>
             </div>
@@ -453,7 +489,7 @@ function renderInboxTab(): string {
             <div class="msg-foot">
               <div>
                 <span>mode: <b>${esc(d.effective_mode)}</b></span>
-                ${d.acked_at ? ` &middot; acked ${esc(relTime(d.acked_at))}` : ""}
+                ${d.acked_at && !isCancelled ? ` &middot; acked ${esc(relTime(d.acked_at))}` : ""}
                 ${d.approved_at ? ` &middot; approved by ${esc(d.approved_by ?? "owner")}` : ""}
                 ${item.mirror_path ? ` &middot; <button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
               </div>
@@ -463,7 +499,11 @@ function renderInboxTab(): string {
                       <button class="btn btn-sm btn-success" data-approve="${esc(m.id)}">Approve &amp; Dispatch</button>
                       <button class="btn btn-sm btn-danger" data-dismiss="${esc(m.id)}">Dismiss</button>
                     </div>`
-                  : ""
+                  : remainingSec > 0
+                    ? `<div style="display:flex;gap:6px">
+                        <button class="btn btn-sm btn-danger" data-cancel-delayed="${esc(m.id)}">Undo Send</button>
+                      </div>`
+                    : ""
               }
             </div>
           </div>
@@ -511,6 +551,11 @@ function renderInboxTab(): string {
               <option value="auto">mode: auto</option>
               <option value="push">mode: push</option>
               <option value="passive">mode: passive</option>
+            </select>
+            <select name="delay_seconds" aria-label="Undo delay">
+              <option value="0">send: now</option>
+              <option value="5">undo: 5s</option>
+              <option value="10">undo: 10s</option>
             </select>
           </div>
           <button type="submit" class="btn btn-primary">Send Reply</button>
@@ -622,7 +667,11 @@ function renderSessionsTab(): string {
       return `
         <div class="proj-card">
           <div>
-            <div style="font-weight:600">${esc(p.alias)}</div>
+            <div style="font-weight:600">
+              ${esc(p.alias)}
+              ${p.group ? `<span class="badge">${esc(p.group)}</span>` : ""}
+              ${p.default_role ? `<span class="badge">role:${esc(p.default_role)}</span>` : ""}
+            </div>
             <div style="font-size:11px;color:var(--fg-2)">mode: <b>${esc(p.delivery_mode)}</b></div>
           </div>
           <button class="btn btn-sm ${isPush ? "btn-primary" : ""}" data-toggle-proj-mode="${esc(p.alias)}" data-next-mode="${isPush ? "passive" : "push"}">
@@ -789,6 +838,14 @@ function renderComposeModal(): string {
             </div>
           </div>
           <div class="field">
+            <label>Undo Window</label>
+            <select name="delay_seconds">
+              <option value="0">Send immediately</option>
+              <option value="5">5-second undo window</option>
+              <option value="10">10-second undo window</option>
+            </select>
+          </div>
+          <div class="field">
             <label>Message (Markdown)</label>
             <textarea name="body" rows="5" placeholder="Write instructions or handoff details..." required></textarea>
           </div>
@@ -853,7 +910,14 @@ function render(): void {
     </div>
     <div class="main">${tabBody}</div>
     ${renderComposeModal()}
-    ${state.toast ? `<div class="toast ${state.toast.isError ? "error" : ""}">${esc(state.toast.text)}</div>` : ""}
+    ${
+      state.toast
+        ? `<div class="toast ${state.toast.isError ? "error" : ""}">
+            <span>${esc(state.toast.text)}</span>
+            ${state.toast.undoMsgId ? ` <button class="btn btn-sm btn-danger" style="margin-left:8px" data-cancel-delayed="${esc(state.toast.undoMsgId)}">Undo</button>` : ""}
+          </div>`
+        : ""
+    }
   `;
 
   bindEvents();
@@ -936,6 +1000,13 @@ function bindEvents(): void {
     });
   });
 
+  document.querySelectorAll<HTMLElement>("[data-cancel-delayed]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.cancelDelayed;
+      if (id) void handleCancelDelayed(id);
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-open-file]").forEach((el) => {
     el.addEventListener("click", () => {
       const path = el.dataset.openFile;
@@ -981,18 +1052,26 @@ function bindEvents(): void {
     const fd = new FormData(form);
     const body = String(fd.get("body") ?? "").trim();
     if (!body) return;
+    const delaySeconds = Number(fd.get("delay_seconds") ?? 0) || 0;
     void (async () => {
       try {
-        await callAppTool("app_compose_message", {
+        const res = await callAppTool<{ id: string }>("app_compose_message", {
           to_project: String(fd.get("to_project") ?? ""),
           topic: String(fd.get("topic") ?? "reply"),
           body,
           status: String(fd.get("status") ?? "OPEN"),
           delivery_mode: String(fd.get("delivery_mode") ?? "auto"),
+          delay_seconds: delaySeconds,
           thread_id: String(fd.get("thread_id") ?? "") || undefined,
           ref_id: String(fd.get("ref_id") ?? "") || undefined,
         });
-        showToast("Reply sent.");
+        showToast(
+          delaySeconds > 0
+            ? `Queued ${res.id} (sending in ${delaySeconds}s)`
+            : `Reply ${res.id} sent.`,
+          false,
+          delaySeconds > 0 ? res.id : undefined,
+        );
         await refreshAll(true);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
@@ -1007,6 +1086,7 @@ function bindEvents(): void {
     const body = String(fd.get("body") ?? "").trim();
     const topic = String(fd.get("topic") ?? "").trim();
     if (!body || !topic) return;
+    const delaySeconds = Number(fd.get("delay_seconds") ?? 0) || 0;
     void (async () => {
       try {
         const res = await callAppTool<{ id: string; thread_id: string }>(
@@ -1017,12 +1097,19 @@ function bindEvents(): void {
             body,
             status: String(fd.get("status") ?? "OPEN"),
             delivery_mode: String(fd.get("delivery_mode") ?? "auto"),
+            delay_seconds: delaySeconds,
           },
         );
         state.composeOpen = false;
         state.selectedThreadId = res.thread_id;
         state.tab = "inbox";
-        showToast(`Sent ${res.id}`);
+        showToast(
+          delaySeconds > 0
+            ? `Queued ${res.id} (sending in ${delaySeconds}s)`
+            : `Sent ${res.id}`,
+          false,
+          delaySeconds > 0 ? res.id : undefined,
+        );
         await refreshAll(true);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
