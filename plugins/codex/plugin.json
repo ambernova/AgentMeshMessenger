@@ -7,9 +7,12 @@
   "repository": "https://github.com/ambernova/AgentMeshMessenger",
   "extensions": {
     "com.openai": {
+      "brandColor": "#6366F1",
       "interface": {
         "displayName": "AgentMeshMessenger",
-        "shortDescription": "Cross-agent local message bus for Antigravity, Claude Code, and Codex."
+        "shortDescription": "Cross-agent local message bus for Antigravity, Claude Code, and Codex.",
+        "logo": "./assets/logo.png",
+        "composerIcon": "./assets/logo.png"
       },
       "mcp_servers": "mcp.json",
       "hooks": "hooks.toml"
