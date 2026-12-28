@@ -59,7 +59,9 @@ One shared local SQLite WAL bus (`bus.sqlite`), one fail-closed content & route 
 Requires **Node.js >= 22.5** (built-in `node:sqlite`, zero native compilation) and **pnpm**.
 
 ```bash
-# 1. Install dependencies, typecheck, build all 3 plugin bundles, and run tests
+# 1. Clone, install dependencies, typecheck, build all 3 plugin bundles, and run tests
+git clone https://github.com/ambernova/AgentMeshMessenger.git
+cd AgentMeshMessenger
 pnpm install
 pnpm run typecheck
 pnpm test

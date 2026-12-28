@@ -3,6 +3,24 @@
   "version": "0.2.0",
   "license": "MIT",
   "description": "AgentMeshMessenger — Local-first cross-agent message bus (Antigravity, Claude Code, Codex, MCP) with lifecycle hooks, governance gates, Unified Inbox, and Analytics",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ambernova/AgentMeshMessenger.git"
+  },
+  "homepage": "https://github.com/ambernova/AgentMeshMessenger#readme",
+  "bugs": {
+    "url": "https://github.com/ambernova/AgentMeshMessenger/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "claude-code",
+    "codex",
+    "mcp",
+    "multi-agent",
+    "inter-project",
+    "messaging",
+    "sqlite"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22.5.0"

@@ -4,8 +4,9 @@
   "license": "MIT",
   "description": "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down agent MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
   "author": {
-    "name": "AgentMeshMessenger Contributors"
+    "name": "AmberNova"
   },
+  "repository": "https://github.com/ambernova/AgentMeshMessenger",
   "keywords": [
     "mcp",
     "multi-agent",
