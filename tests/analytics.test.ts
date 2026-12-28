@@ -220,6 +220,57 @@ describe("Analytics Engine, Reports & CSV/JSON Export", () => {
     bus2.close();
   });
 
+  it("aligns half-hour timezone hourly buckets to 00:00 and measures non-zero duration for threads opening with AGREED", () => {
+    const bus = new MessageBus(tempHome);
+    bus.registerOrTouchSession({ conversation_id: "conv-a", workspace_paths: ["/ws/repo-a"] });
+    bus.registerOrTouchSession({ conversation_id: "conv-b", workspace_paths: ["/ws/repo-b"] });
+
+    // Single-message AGREED broadcast that gets acked later
+    const m1 = bus.sendMessage({
+      conversation_id: "conv-a",
+      to_project: "repo-b",
+      topic: "agreed-broadcast",
+      status: "AGREED",
+      body: "Sealed release broadcast",
+    });
+    bus.ackMessages({ conversation_id: "conv-b", message_ids: [m1.message.id] });
+    bus.close();
+
+    const db = openBusDatabase(join(tempHome, "bus.sqlite"), { skipMigrations: true });
+    const createdMs = Date.parse(
+      (
+        db
+          .prepare("SELECT created_at FROM messages WHERE id = ?")
+          .get(m1.message.id) as { created_at: string }
+      ).created_at,
+    );
+    db.prepare("UPDATE deliveries SET acked_at = ? WHERE message_id = ?").run(
+      new Date(createdMs + 45_000).toISOString(),
+      m1.message.id,
+    );
+    db.close();
+
+    const bus2 = new MessageBus(tempHome);
+    // IST (+05:30 -> getTimezoneOffset = -330): local midnight 2026-12-28 00:00 IST == 2026-12-27T18:30:00.000Z
+    const istMidnightUtc = "2026-12-27T18:30:00.000Z";
+    const istNoonUtc = "2026-12-28T06:30:00.000Z";
+    const tzReport = bus2.getAnalytics({
+      since: istMidnightUtc,
+      until: istNoonUtc,
+      tz_offset_minutes: -330,
+    });
+    assert.equal(tzReport.volume_over_time.granularity, "hour");
+    assert.equal(tzReport.volume_over_time.buckets[0]?.label, "00:00");
+
+    const allReport = bus2.getAnalytics({ include_archived: true });
+    const broadcastThread = allReport.slowest_threads.find(
+      (t) => t.topic === "agreed-broadcast",
+    );
+    assert.ok(broadcastThread);
+    assert.equal(broadcastThread.duration_ms, 45_000);
+    bus2.close();
+  });
+
   it("exposes app_get_analytics and app_export_analytics as app-only MCP tools", async () => {
     const seed = new MessageBus(tempHome);
     seed.registerOrTouchSession({ conversation_id: "conv-a", workspace_paths: ["/ws/repo-a"] });

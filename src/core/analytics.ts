@@ -460,10 +460,12 @@ export function computeAnalyticsReport(
   const granularity: "hour" | "day" = spanMs <= 48 * 3_600_000 ? "hour" : "day";
 
   const bucketMap = new Map<string, TimeBucketStat>();
-  // Pre-seed hourly/daily timeline when a bounded range is sensible (<= 31 days or <= 24 hours)
+  const tzShiftMs = tzOffsetMinutes * 60_000;
+  // Pre-seed hourly/daily timeline aligned to the caller's local timezone boundaries
   if (granularity === "hour" && sinceMs !== null) {
     const endCap = Math.min(spanEnd, sinceMs + 48 * 3_600_000);
-    const startHour = Math.floor(sinceMs / 3_600_000) * 3_600_000;
+    const startHour =
+      Math.floor((sinceMs - tzShiftMs) / 3_600_000) * 3_600_000 + tzShiftMs;
     for (let t = startHour; t <= endCap; t += 3_600_000) {
       const { key, label } = formatBucketKey(t, "hour", tzOffsetMinutes);
       if (!bucketMap.has(key)) {
@@ -476,7 +478,8 @@ export function computeAnalyticsReport(
       }
     }
   } else if (granularity === "day" && sinceMs !== null && spanMs <= 62 * 86_400_000) {
-    const startDay = Math.floor(sinceMs / 86_400_000) * 86_400_000;
+    const startDay =
+      Math.floor((sinceMs - tzShiftMs) / 86_400_000) * 86_400_000 + tzShiftMs;
     for (let t = startDay; t <= spanEnd; t += 86_400_000) {
       const { key, label } = formatBucketKey(t, "day", tzOffsetMinutes);
       if (!bucketMap.has(key)) {
@@ -537,14 +540,14 @@ export function computeAnalyticsReport(
     const last = threadMsgs[threadMsgs.length - 1]!;
 
     const participants = new Set<string>();
-    let firstDone: AnalyticsMsgRow | null = null;
+    let lastDone: AnalyticsMsgRow | null = null;
     let hadOwnerGate = false;
 
     for (const m of threadMsgs) {
       participants.add(m.m_from_project);
       participants.add(m.m_to_project);
-      if (!firstDone && (m.m_status === "AGREED" || m.m_status === "CLOSED")) {
-        firstDone = m;
+      if (m.m_status === "AGREED" || m.m_status === "CLOSED") {
+        lastDone = m;
       }
       if (
         m.m_status === "NEEDS-OWNER" ||
@@ -555,7 +558,7 @@ export function computeAnalyticsReport(
       }
     }
 
-    const completed = firstDone !== null;
+    const completed = lastDone !== null;
     const archived = first.t_archived_at !== null;
     if (archived) archivedThreads++;
     if (completed) {
@@ -566,8 +569,21 @@ export function computeAnalyticsReport(
     }
 
     const startMs = parseMs(first.t_created_at) ?? parseMs(first.m_created_at);
-    const doneMs = firstDone ? parseMs(firstDone.m_created_at) : null;
-    const endMs = doneMs ?? parseMs(last.m_created_at);
+    // Use latest AGREED/CLOSED message (or its ack timestamp if the thread opened
+    // with a single AGREED broadcast) so multi-message threads aren't reported as 0ms.
+    let doneIso: string | null = null;
+    if (lastDone) {
+      doneIso =
+        lastDone.m_id === first.m_id && lastDone.d_acked_at
+          ? lastDone.d_acked_at
+          : lastDone.m_created_at;
+    }
+    const doneMs = parseMs(doneIso);
+    const openEndMs =
+      threadMsgs.length === 1 && last.d_acked_at
+        ? parseMs(last.d_acked_at)
+        : parseMs(last.m_created_at);
+    const endMs = doneMs ?? openEndMs;
     const durationMs =
       startMs !== null && endMs !== null ? Math.max(0, endMs - startMs) : null;
 
@@ -592,7 +608,7 @@ export function computeAnalyticsReport(
       had_owner_gate: hadOwnerGate,
       archived,
       created_at: first.t_created_at,
-      completed_at: firstDone ? firstDone.m_created_at : null,
+      completed_at: doneIso,
       duration_ms: durationMs,
     });
   }
