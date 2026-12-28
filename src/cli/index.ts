@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -15,6 +16,8 @@ import { DEFAULT_CONFIG } from "../core/config.js";
 import { ensureMessengerDirs, expandTilde, getMessengerPaths } from "../core/paths.js";
 import { LiveAntigravityClient } from "../router/client.js";
 import { PushRouterEngine } from "../router/engine.js";
+import { formatTerminalAnalytics } from "./stats.js";
+import { startStandaloneUiServer } from "./ui-server.js";
 
 interface ParsedArgs {
   command: string;
@@ -79,6 +82,9 @@ Commands:
   unarchive <THR-ID>                  Restore an archived thread back to active inbox
   maintain [--dry-run] [--archive-days <N>] [--purge-days <N>]
                                       Run archive & purge retention policy and reclaim WAL space
+  stats [--today|--week|--month|--all] [--since <ISO>] [--until <ISO>] [--project <alias>] [--no-archived] [--export <csv|json>]
+                                      Show workflow analytics, latency breakdown & bars in terminal
+  ui [--port <port>] [--no-open]      Launch local loopback web UI (127.0.0.1) for Inbox & Analytics
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
   install [--target <dir>] [--symlink] Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger (copies by default so UI logo assets resolve cleanly)
@@ -265,6 +271,115 @@ function runInstallSidecar(
   }
 }
 
+function openUrlInBrowser(url: string): void {
+  try {
+    if (process.platform === "darwin") {
+      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+    } else if (process.platform === "win32") {
+      spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore" }).unref();
+    } else {
+      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    }
+  } catch {
+    // Non-fatal in headless/SSH terminals
+  }
+}
+
+function resolveStatsWindow(flags: Record<string, string | boolean>): {
+  since?: string;
+  until?: string;
+  label: string;
+} {
+  const rawSince = getStringFlag(flags, "since");
+  const rawUntil = getStringFlag(flags, "until");
+  if (rawSince || rawUntil) {
+    const since =
+      rawSince && /^\d{4}-\d{2}-\d{2}$/.test(rawSince)
+        ? new Date(`${rawSince}T00:00:00`).toISOString()
+        : rawSince;
+    const until =
+      rawUntil && /^\d{4}-\d{2}-\d{2}$/.test(rawUntil)
+        ? new Date(`${rawUntil}T23:59:59.999`).toISOString()
+        : rawUntil;
+    return {
+      since,
+      until,
+      label: `${rawSince ?? "start"} .. ${rawUntil ?? "now"}`,
+    };
+  }
+  if (flags.all) {
+    return { label: "All Time" };
+  }
+  const now = new Date();
+  if (flags.month) {
+    const start = new Date(now.getFullYear(), now.getMonth(), 1);
+    return { since: start.toISOString(), label: "This Month" };
+  }
+  if (flags.week) {
+    const day = now.getDay();
+    const diffToMon = (day + 6) % 7;
+    const start = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - diffToMon,
+    );
+    return { since: start.toISOString(), label: "This Week" };
+  }
+  // Default: Today
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return { since: start.toISOString(), label: "Today" };
+}
+
+async function runUiServer(
+  flags: Record<string, string | boolean>,
+  dataDir: string | undefined,
+  asJson: boolean,
+): Promise<void> {
+  const portFlag = getStringFlag(flags, "port");
+  const explicitPort = portFlag !== undefined ? Number(portFlag) : undefined;
+  if (
+    explicitPort !== undefined &&
+    (!Number.isInteger(explicitPort) || explicitPort < 0 || explicitPort > 65535)
+  ) {
+    throw new BusError("INVALID_INPUT", `Invalid --port value: ${portFlag}`);
+  }
+
+  let handle;
+  try {
+    handle = await startStandaloneUiServer({
+      homeDir: dataDir,
+      port: explicitPort ?? 4789,
+    });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EADDRINUSE" && explicitPort === undefined) {
+      handle = await startStandaloneUiServer({ homeDir: dataDir, port: 0 });
+    } else {
+      throw err;
+    }
+  }
+
+  if (asJson) {
+    console.log(JSON.stringify({ url: handle.url, port: handle.port }));
+  } else {
+    console.log(`Inter-Project Messenger UI running at ${handle.url}`);
+    console.log("  Bound to loopback only (127.0.0.1) with per-session CSRF token.");
+    console.log("  Press Ctrl+C to stop.");
+  }
+
+  if (!flags["no-open"]) {
+    openUrlInBrowser(handle.url);
+  }
+
+  await new Promise<void>((resolveStop) => {
+    const shutdown = () => {
+      void handle.close().finally(() => resolveStop());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+}
+
 async function main(): Promise<void> {
   const { command, positionals, flags } = parseArgs(process.argv.slice(2));
   const dataDir = getStringFlag(flags, "data-dir");
@@ -308,6 +423,11 @@ async function main(): Promise<void> {
       });
       const outcome = await engine.syncSessionMetadata();
       console.log(JSON.stringify(outcome, null, 2));
+      return;
+    }
+
+    if (command === "ui") {
+      await runUiServer(flags, dataDir, asJson);
       return;
     }
 
@@ -508,6 +628,56 @@ async function main(): Promise<void> {
             console.log(`  Markdown exported pre-purge:   ${res.exported_before_purge_count}`);
             console.log(`  Stale hidden sessions pruned:  ${res.pruned_sessions_count}`);
             console.log(`  WAL/DB space reclaimed:        ${res.reclaimed_wal}`);
+          }
+          break;
+        }
+
+        case "stats": {
+          const { since, until, label } = resolveStatsWindow(flags);
+          const project = getStringFlag(flags, "project");
+          const includeArchived = !Boolean(flags["no-archived"]);
+          const query = {
+            since,
+            until,
+            project,
+            include_archived: includeArchived,
+            tz_offset_minutes: new Date().getTimezoneOffset(),
+          };
+          const exportFmt = getStringFlag(flags, "export");
+          if (exportFmt) {
+            if (exportFmt !== "csv" && exportFmt !== "json") {
+              throw new BusError(
+                "INVALID_INPUT",
+                "Invalid --export format. Use --export csv or --export json.",
+              );
+            }
+            const exported = bus.exportAnalytics(query, exportFmt);
+            if (asJson) {
+              console.log(
+                JSON.stringify(
+                  {
+                    file_path: exported.file_path,
+                    filename: exported.filename,
+                    format: exported.format,
+                    bytes: exported.bytes,
+                  },
+                  null,
+                  2,
+                ),
+              );
+            } else {
+              console.log(
+                `Exported ${exported.format.toUpperCase()} analytics (${exported.bytes} bytes) -> ${exported.file_path}`,
+              );
+            }
+            break;
+          }
+
+          const report = bus.getAnalytics(query);
+          if (asJson) {
+            console.log(JSON.stringify(report, null, 2));
+          } else {
+            console.log(formatTerminalAnalytics(report, label));
           }
           break;
         }

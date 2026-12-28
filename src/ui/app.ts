@@ -187,6 +187,17 @@ const state = {
 let toastTimer: number | null = null;
 let pollTimer: number | null = null;
 
+const standaloneToken =
+  document
+    .querySelector<HTMLMetaElement>('meta[name="agy-standalone-token"]')
+    ?.content?.trim() || null;
+const isStandaloneMode = Boolean(standaloneToken);
+let standaloneTheme: "light" | "dark" =
+  typeof window !== "undefined" &&
+  window.matchMedia?.("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+
 const app = new App({ name: "agy-messenger-inbox", version: "0.1.0" }, {});
 
 function esc(value: unknown): string {
@@ -414,6 +425,26 @@ async function callAppTool<T>(
   name: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
+  if (isStandaloneMode && standaloneToken) {
+    const resp = await fetch("/api/tool", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agy-Token": standaloneToken,
+      },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    const payload = (await resp.json()) as {
+      ok?: boolean;
+      result?: T;
+      message?: string;
+      error?: string;
+    };
+    if (!resp.ok || !payload.ok) {
+      throw new Error(payload.message ?? payload.error ?? `HTTP ${resp.status}`);
+    }
+    return payload.result as T;
+  }
   const res = await app.callServerTool({ name, arguments: args });
   return parseToolJson<T>(res);
 }
@@ -512,6 +543,11 @@ async function handleCancelDelayed(msgId: string): Promise<void> {
 }
 
 async function handleOpenMirrorFile(filePath: string): Promise<void> {
+  if (isStandaloneMode) {
+    await navigator.clipboard?.writeText(filePath).catch(() => {});
+    showToast(`Copied file path: ${filePath}`);
+    return;
+  }
   try {
     const uri = toFileUri(filePath);
     const res = await app.request(
@@ -1379,6 +1415,11 @@ function render(): void {
         <div class="brand-title">Inter-Project Messenger</div>
       </div>
       <div class="topbar-actions">
+        ${
+          isStandaloneMode
+            ? `<button class="btn" id="btn-toggle-theme" title="Switch theme">${standaloneTheme === "dark" ? "Light" : "Dark"}</button>`
+            : ""
+        }
         <button class="btn" id="btn-refresh" ${state.busy ? "disabled" : ""}>Refresh</button>
         <button class="btn btn-primary" id="btn-open-compose">+ Compose</button>
       </div>
@@ -1425,6 +1466,12 @@ function render(): void {
 function bindEvents(): void {
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     void refreshAll(false);
+  });
+
+  document.getElementById("btn-toggle-theme")?.addEventListener("click", () => {
+    standaloneTheme = standaloneTheme === "dark" ? "light" : "dark";
+    applyDocumentTheme(standaloneTheme);
+    render();
   });
 
   document.getElementById("btn-open-compose")?.addEventListener("click", () => {
@@ -1808,6 +1855,24 @@ function isUserTyping(): boolean {
 }
 
 async function boot(): Promise<void> {
+  if (isStandaloneMode) {
+    applyDocumentTheme(standaloneTheme);
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    mq?.addEventListener?.("change", (ev) => {
+      standaloneTheme = ev.matches ? "dark" : "light";
+      applyDocumentTheme(standaloneTheme);
+      render();
+    });
+    state.canUpdateContext = false;
+    await refreshAll(false);
+    pollTimer = window.setInterval(() => {
+      if (!state.composeOpen && !isUserTyping()) {
+        void refreshAll(true);
+      }
+    }, 4000);
+    return;
+  }
+
   // Register ALL handlers BEFORE calling app.connect()
   app.ontoolinput = ({ arguments: args }) => {
     const a = (args ?? {}) as { project?: string; tab?: ActiveTab; thread_id?: string };

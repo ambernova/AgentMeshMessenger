@@ -1,0 +1,311 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { BusError, MessageBus } from "../core/bus.js";
+import { DELIVERY_MODES, MESSAGE_STATUSES } from "../core/types.js";
+import { LiveAntigravityClient } from "../router/client.js";
+
+export function loadInboxHtml(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    process.env.AGY_MESSENGER_APP_HTML,
+    join(here, "inbox.html"),
+    join(here, "plugin", "bin", "inbox.html"),
+    join(process.cwd(), "dist", "inbox.html"),
+  ].filter((p): p is string => Boolean(p && p.trim().length > 0));
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return readFileSync(candidate, "utf8");
+    }
+  }
+  throw new BusError(
+    "UI_BUNDLE_MISSING",
+    "Unified Inbox HTML bundle (inbox.html) not found. Run `pnpm run build` first.",
+  );
+}
+
+const APP_TOOL_SCHEMAS = {
+  app_get_inbox_snapshot: z.object({}).strict().default({}),
+  app_read_thread: z.object({
+    thread_or_msg_id: z.string().min(1),
+  }),
+  app_approve_owner_gate: z.object({
+    message_id: z.string().min(1),
+  }),
+  app_dismiss_held: z.object({
+    message_id: z.string().min(1),
+    reason: z.string().max(300).optional(),
+  }),
+  app_compose_message: z.object({
+    to_project: z.string().min(1),
+    topic: z.string().min(1).max(160),
+    body: z.string().min(1),
+    status: z.enum(MESSAGE_STATUSES).optional().default("OPEN"),
+    delivery_mode: z.enum(DELIVERY_MODES).optional().default("auto"),
+    thread_id: z.string().min(1).optional(),
+    ref_id: z.string().min(1).optional(),
+    to_conversation_id: z.string().min(1).optional(),
+    to_role: z.string().min(1).optional(),
+    delay_seconds: z.number().int().min(0).max(60).optional().default(0),
+  }),
+  app_cancel_delayed_message: z.object({
+    message_id: z.string().min(1),
+  }),
+  app_toggle_session_incoming: z.object({
+    conversation_id: z.string().min(1),
+    accept_incoming: z.boolean(),
+  }),
+  app_set_project_delivery_mode: z.object({
+    project_alias: z.string().min(1),
+    delivery_mode: z.enum(["passive", "push"]),
+  }),
+  app_upsert_route_policy: z.object({
+    from: z.string().min(1),
+    to: z.string().min(1),
+    action: z.enum(["allow", "ask", "deny"]),
+    reason: z.string().max(200).optional(),
+  }),
+  app_delete_route_policy: z.object({
+    from: z.string().min(1),
+    to: z.string().min(1),
+  }),
+  app_archive_thread: z.object({
+    thread_id: z.string().min(1),
+    archived: z.boolean(),
+  }),
+  app_update_retention_config: z.object({
+    archive_after_days: z.number().int().min(0).max(3650).optional(),
+    purge_after_days: z.number().int().min(0).max(3650).optional(),
+    prune_stale_sessions_after_days: z.number().int().min(0).max(3650).optional(),
+    auto_run_in_router: z.boolean().optional(),
+    export_markdown_before_purge: z.boolean().optional(),
+  }),
+  app_run_retention: z.object({
+    dry_run: z.boolean().optional().default(true),
+    archive_after_days: z.number().int().min(0).max(3650).optional(),
+    purge_after_days: z.number().int().min(0).max(3650).optional(),
+  }),
+  app_get_analytics: z.object({
+    since: z.string().min(1).optional(),
+    until: z.string().min(1).optional(),
+    project: z.string().min(1).optional(),
+    include_archived: z.boolean().optional().default(true),
+    tz_offset_minutes: z.number().int().min(-840).max(840).optional(),
+  }),
+  app_export_analytics: z.object({
+    format: z.enum(["csv", "json"]),
+    since: z.string().min(1).optional(),
+    until: z.string().min(1).optional(),
+    project: z.string().min(1).optional(),
+    include_archived: z.boolean().optional().default(true),
+    tz_offset_minutes: z.number().int().min(-840).max(840).optional(),
+  }),
+} as const;
+
+export type AppToolName = keyof typeof APP_TOOL_SCHEMAS;
+
+/**
+ * Execute any of the 15 owner UI (`app_*`) tools against a short-lived WAL
+ * connection (or an injected MessageBus instance). Used by the standalone
+ * `agy-messenger ui` HTTP server so standalone browser mode matches MCP App
+ * behavior identically.
+ */
+export async function executeAppTool(
+  busOrHomeDir: MessageBus | string | undefined,
+  toolName: string,
+  rawArgs: unknown = {},
+): Promise<unknown> {
+  if (!Object.prototype.hasOwnProperty.call(APP_TOOL_SCHEMAS, toolName)) {
+    throw new BusError("UNKNOWN_TOOL", `Unsupported UI tool: ${toolName}`);
+  }
+
+  function withBus<T>(fn: (bus: MessageBus) => T): T {
+    if (busOrHomeDir instanceof MessageBus) {
+      return fn(busOrHomeDir);
+    }
+    const bus = new MessageBus(busOrHomeDir, { skipMigrations: true });
+    try {
+      return fn(bus);
+    } finally {
+      bus.close();
+    }
+  }
+
+  const name = toolName as AppToolName;
+  const parsedObj = rawArgs === null || rawArgs === undefined ? {} : rawArgs;
+
+  switch (name) {
+    case "app_get_inbox_snapshot": {
+      const base = withBus((bus) => {
+        const cfg = bus.getConfig();
+        const threads = bus.listThreadSummaries(100);
+        const inboxAll = bus.getInbox({
+          unread_only: true,
+          include_held: true,
+          include_held_bodies: true,
+          limit: 200,
+        });
+        const heldMessages = inboxAll.messages.filter(
+          (m) => m.delivery.state === "held_owner",
+        );
+        const sessions = bus.listSessions();
+        const projects = Object.entries(cfg.projects)
+          .map(([alias, proj]) => ({
+            alias,
+            group: proj.group ?? null,
+            default_role: proj.default_role ?? null,
+            delivery_mode: proj.delivery_mode ?? cfg.default_delivery_mode,
+            allow_push: proj.allow_push !== false,
+            allow_spawn_conversation: Boolean(proj.allow_spawn_conversation),
+          }))
+          .sort((a, b) => a.alias.localeCompare(b.alias));
+        const recentAudit = bus.readRecentAuditEvents(50);
+        const policyInfo = bus.getRoutePolicies();
+        const storageStats = bus.getStorageStats();
+        return {
+          home_dir: bus.paths.homeDir,
+          mirror_enabled: cfg.mirror.enabled,
+          retention: cfg.retention,
+          storage_stats: storageStats,
+          threads,
+          held_messages: heldMessages,
+          sessions,
+          projects,
+          route_policies: policyInfo.route_policies,
+          policy_load_error: policyInfo.load_error,
+          recent_audit: recentAudit,
+        };
+      });
+
+      const runtimeClient = new LiveAntigravityClient();
+      const sessionsWithState = await Promise.all(
+        base.sessions.map(async (s, idx) => {
+          const probed =
+            idx < 20
+              ? await runtimeClient.getConversationRunState(s.conversation_id)
+              : "UNAVAILABLE";
+          const runState =
+            probed !== "UNAVAILABLE"
+              ? probed
+              : s.live_run_state ?? "UNAVAILABLE";
+          return {
+            ...s,
+            run_state: runState,
+          };
+        }),
+      );
+
+      return { ...base, sessions: sessionsWithState };
+    }
+
+    case "app_read_thread": {
+      const args = APP_TOOL_SCHEMAS.app_read_thread.parse(parsedObj);
+      return withBus((bus) =>
+        bus.readThread({
+          thread_or_msg_id: args.thread_or_msg_id,
+          is_owner: true,
+        }),
+      );
+    }
+
+    case "app_approve_owner_gate": {
+      const args = APP_TOOL_SCHEMAS.app_approve_owner_gate.parse(parsedObj);
+      return withBus((bus) => bus.approveOwnerGate(args.message_id, "owner-ui"));
+    }
+
+    case "app_dismiss_held": {
+      const args = APP_TOOL_SCHEMAS.app_dismiss_held.parse(parsedObj);
+      return withBus((bus) =>
+        bus.dismissHeldMessage(
+          args.message_id,
+          "owner-ui",
+          args.reason ?? "Dismissed by owner in Inbox UI",
+        ),
+      );
+    }
+
+    case "app_compose_message": {
+      const args = APP_TOOL_SCHEMAS.app_compose_message.parse(parsedObj);
+      const result = withBus((bus) => bus.sendOwnerMessage(args));
+      return {
+        id: result.message.id,
+        thread_id: result.message.thread_id,
+        to_project: result.message.to_project,
+        status: result.message.status,
+        delivery_state: result.delivery.state,
+        effective_mode: result.delivery.effective_mode,
+        deliver_after: result.delivery.deliver_after,
+        mirror_path: result.mirror_path,
+      };
+    }
+
+    case "app_cancel_delayed_message": {
+      const args = APP_TOOL_SCHEMAS.app_cancel_delayed_message.parse(parsedObj);
+      return withBus((bus) => bus.cancelDelayedMessage(args.message_id, "owner-ui"));
+    }
+
+    case "app_toggle_session_incoming": {
+      const args = APP_TOOL_SCHEMAS.app_toggle_session_incoming.parse(parsedObj);
+      const session = withBus((bus) => bus.updateSessionRegistration(args));
+      return { session };
+    }
+
+    case "app_set_project_delivery_mode": {
+      const args = APP_TOOL_SCHEMAS.app_set_project_delivery_mode.parse(parsedObj);
+      const config = withBus((bus) =>
+        bus.setProjectDeliveryMode(args.project_alias, args.delivery_mode),
+      );
+      return {
+        project_alias: args.project_alias,
+        delivery_mode: args.delivery_mode,
+        projects: config.projects,
+      };
+    }
+
+    case "app_upsert_route_policy": {
+      const args = APP_TOOL_SCHEMAS.app_upsert_route_policy.parse(parsedObj);
+      const rules = withBus((bus) => bus.upsertRoutePolicy(args));
+      return { route_policies: rules };
+    }
+
+    case "app_delete_route_policy": {
+      const args = APP_TOOL_SCHEMAS.app_delete_route_policy.parse(parsedObj);
+      const rules = withBus((bus) => bus.deleteRoutePolicy(args.from, args.to));
+      return { route_policies: rules };
+    }
+
+    case "app_archive_thread": {
+      const args = APP_TOOL_SCHEMAS.app_archive_thread.parse(parsedObj);
+      const thread = withBus((bus) =>
+        args.archived
+          ? bus.archiveThread(args.thread_id, "owner-ui")
+          : bus.unarchiveThread(args.thread_id, "owner-ui"),
+      );
+      return { thread };
+    }
+
+    case "app_update_retention_config": {
+      const args = APP_TOOL_SCHEMAS.app_update_retention_config.parse(parsedObj);
+      const cfg = withBus((bus) => bus.updateRetentionConfig(args));
+      return { retention: cfg.retention };
+    }
+
+    case "app_run_retention": {
+      const args = APP_TOOL_SCHEMAS.app_run_retention.parse(parsedObj);
+      return withBus((bus) => bus.runRetentionMaintenance(args));
+    }
+
+    case "app_get_analytics": {
+      const args = APP_TOOL_SCHEMAS.app_get_analytics.parse(parsedObj);
+      return withBus((bus) => bus.getAnalytics(args));
+    }
+
+    case "app_export_analytics": {
+      const args = APP_TOOL_SCHEMAS.app_export_analytics.parse(parsedObj);
+      const { format, ...query } = args;
+      return withBus((bus) => bus.exportAnalytics(query, format));
+    }
+  }
+}
