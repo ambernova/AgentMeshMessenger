@@ -86,6 +86,13 @@ interface AuditEvent {
   [key: string]: unknown;
 }
 
+interface RoutePolicyRule {
+  from: string;
+  to: string;
+  action: "allow" | "ask" | "deny";
+  reason?: string;
+}
+
 interface SnapshotPayload {
   home_dir: string;
   mirror_enabled: boolean;
@@ -93,6 +100,8 @@ interface SnapshotPayload {
   held_messages: MessageWithDelivery[];
   sessions: SessionWithState[];
   projects: ProjectSummary[];
+  route_policies: RoutePolicyRule[];
+  policy_load_error: string | null;
   recent_audit: AuditEvent[];
 }
 
@@ -384,6 +393,36 @@ async function handleToggleProjectMode(
   }
 }
 
+async function handleUpsertRoutePolicy(
+  from: string,
+  to: string,
+  action: "allow" | "ask" | "deny",
+  reason?: string,
+): Promise<void> {
+  try {
+    await callAppTool("app_upsert_route_policy", {
+      from,
+      to,
+      action,
+      ...(reason ? { reason } : {}),
+    });
+    showToast(`Route ${from} -> ${to} set to ${action.toUpperCase()}.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleDeleteRoutePolicy(from: string, to: string): Promise<void> {
+  try {
+    await callAppTool("app_delete_route_policy", { from, to });
+    showToast(`Removed route policy ${from} -> ${to}.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
 function getFilteredThreads(): ThreadSummary[] {
   const threads = state.snapshot?.threads ?? [];
   return threads.filter((t) => {
@@ -661,6 +700,8 @@ function renderApprovalsTab(): string {
 function renderSessionsTab(): string {
   const projects = state.snapshot?.projects ?? [];
   const sessions = state.snapshot?.sessions ?? [];
+  const routePolicies = state.snapshot?.route_policies ?? [];
+  const projectOptions = getProjectOptions();
 
   const projCards = projects
     .map((p) => {
@@ -682,6 +723,35 @@ function renderSessionsTab(): string {
       `;
     })
     .join("");
+
+  const policyRows =
+    routePolicies.length === 0
+      ? `<tr><td colspan="4" class="empty" style="padding:14px">No route policies configured (default: allow all routes not blocked in policy.json).</td></tr>`
+      : routePolicies
+          .map((r) => {
+            const actionClass =
+              r.action === "allow"
+                ? "state-acked"
+                : r.action === "ask"
+                  ? "state-held_owner"
+                  : "state-failed";
+            return `
+              <tr>
+                <td class="mono"><b>${esc(r.from)}</b> &rarr; <b>${esc(r.to)}</b></td>
+                <td><span class="badge ${actionClass}">${esc(r.action.toUpperCase())}</span></td>
+                <td style="color:var(--fg-2)">${r.reason ? esc(r.reason) : `<span style="color:var(--fg-3)">-</span>`}</td>
+                <td>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap">
+                    <button class="btn btn-sm ${r.action === "allow" ? "btn-success" : ""}" data-set-route-action="allow" data-route-from="${esc(r.from)}" data-route-to="${esc(r.to)}" data-route-reason="${esc(r.reason ?? "")}">Allow</button>
+                    <button class="btn btn-sm ${r.action === "ask" ? "btn-primary" : ""}" data-set-route-action="ask" data-route-from="${esc(r.from)}" data-route-to="${esc(r.to)}" data-route-reason="${esc(r.reason ?? "")}">Ask</button>
+                    <button class="btn btn-sm ${r.action === "deny" ? "btn-danger" : ""}" data-set-route-action="deny" data-route-from="${esc(r.from)}" data-route-to="${esc(r.to)}" data-route-reason="${esc(r.reason ?? "")}">Deny</button>
+                    <button class="btn btn-sm" data-delete-route-from="${esc(r.from)}" data-delete-route-to="${esc(r.to)}" title="Remove rule">&times;</button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          })
+          .join("");
 
   const rows =
     sessions.length === 0
@@ -730,6 +800,45 @@ function renderSessionsTab(): string {
       <div>
         <h3 class="section-title">Project Delivery Modes</h3>
         <div class="card-grid">${projCards || `<div class="empty">No projects configured in config.json.</div>`}</div>
+      </div>
+      <div>
+        <h3 class="section-title">Route Governance Policies (allow / ask / deny)</h3>
+        ${
+          state.snapshot?.policy_load_error
+            ? `<div class="proj-card" style="border-color:var(--danger-fg);color:var(--danger-fg)">Policy load error (failing closed): ${esc(state.snapshot.policy_load_error)}</div>`
+            : ""
+        }
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Route (From &rarr; To)</th>
+                <th>Action</th>
+                <th>Reason</th>
+                <th>Controls</th>
+              </tr>
+            </thead>
+            <tbody>${policyRows}</tbody>
+          </table>
+        </div>
+        <form id="route-policy-form" class="policy-add-row">
+          <select name="from" aria-label="From project">
+            <option value="*">* (any sender)</option>
+            ${projectOptions.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+          </select>
+          <span style="color:var(--fg-2)">&rarr;</span>
+          <select name="to" aria-label="To project">
+            <option value="*">* (any target)</option>
+            ${projectOptions.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+          </select>
+          <select name="action" aria-label="Action">
+            <option value="ask">ASK (hold for approval)</option>
+            <option value="deny">DENY (hard block)</option>
+            <option value="allow">ALLOW</option>
+          </select>
+          <input type="text" name="reason" placeholder="Optional reason (e.g. prod gate)" />
+          <button type="submit" class="btn btn-primary btn-sm">Save Rule</button>
+        </form>
       </div>
       <div>
         <h3 class="section-title">Registered Antigravity Sessions (${sessions.length})</h3>
@@ -1047,6 +1156,40 @@ function bindEvents(): void {
         void handleToggleProjectMode(alias, nextMode);
       }
     });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-set-route-action]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const from = el.dataset.routeFrom;
+      const to = el.dataset.routeTo;
+      const action = el.dataset.setRouteAction as "allow" | "ask" | "deny";
+      const reason = el.dataset.routeReason || undefined;
+      if (from && to && action) {
+        void handleUpsertRoutePolicy(from, to, action, reason);
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-delete-route-from]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const from = el.dataset.deleteRouteFrom;
+      const to = el.dataset.deleteRouteTo;
+      if (from && to) {
+        void handleDeleteRoutePolicy(from, to);
+      }
+    });
+  });
+
+  document.getElementById("route-policy-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const form = ev.target as HTMLFormElement;
+    const fd = new FormData(form);
+    const from = String(fd.get("from") ?? "").trim();
+    const to = String(fd.get("to") ?? "").trim();
+    const action = String(fd.get("action") ?? "ask") as "allow" | "ask" | "deny";
+    const reason = String(fd.get("reason") ?? "").trim() || undefined;
+    if (!from || !to) return;
+    void handleUpsertRoutePolicy(from, to, action, reason);
   });
 
   document.getElementById("quick-reply-form")?.addEventListener("submit", (ev) => {

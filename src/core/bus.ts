@@ -24,6 +24,9 @@ import type {
   MessageWithDelivery,
   PolicyViolation,
   ProjectDirectoryEntry,
+  RoutePolicyAction,
+  RoutePolicyRule,
+  RouteRule,
   SessionRecord,
   ThreadRecord,
 } from "./types.js";
@@ -2048,5 +2051,138 @@ export class MessageBus {
       cancelled_by: cancelledBy,
     });
     return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Owner-Only Route Policy Management (policy.json)
+  // ---------------------------------------------------------------------------
+
+  getRoutePolicies(): {
+    route_policies: RoutePolicyRule[];
+    blocked_routes: RouteRule[];
+    ask_routes: RouteRule[];
+    load_error: string | null;
+  } {
+    const loaded = loadPolicy(this.paths.policyPath);
+    if (loaded.loadError || !loaded.config) {
+      return {
+        route_policies: [],
+        blocked_routes: [],
+        ask_routes: [],
+        load_error: loaded.loadError ?? "Failed to load policy.json",
+      };
+    }
+    return {
+      route_policies: Array.isArray(loaded.config.route_policies)
+        ? loaded.config.route_policies
+        : [],
+      blocked_routes: Array.isArray(loaded.config.blocked_routes)
+        ? loaded.config.blocked_routes
+        : [],
+      ask_routes: Array.isArray(loaded.config.ask_routes)
+        ? loaded.config.ask_routes
+        : [],
+      load_error: null,
+    };
+  }
+
+  upsertRoutePolicy(input: {
+    from: string;
+    to: string;
+    action: RoutePolicyAction;
+    reason?: string;
+  }): RoutePolicyRule[] {
+    const from = input.from.trim();
+    const to = input.to.trim();
+    if (!from || !to) {
+      throw new BusError("INVALID_INPUT", "'from' and 'to' project aliases (or '*') are required.");
+    }
+    const loaded = loadPolicy(this.paths.policyPath);
+    if (loaded.loadError || !loaded.config) {
+      throw new BusError(
+        "POLICY_CONFIG_ERROR",
+        `Cannot update policy.json because it failed to parse: ${loaded.loadError ?? "unknown error"}`,
+      );
+    }
+
+    const policy = structuredClone(loaded.config);
+    const rules: RoutePolicyRule[] = Array.isArray(policy.route_policies)
+      ? [...policy.route_policies]
+      : [];
+
+    const reason = input.reason?.trim() || undefined;
+    const newRule: RoutePolicyRule = {
+      from,
+      to,
+      action: input.action,
+      ...(reason ? { reason } : {}),
+    };
+
+    const existingIdx = rules.findIndex(
+      (r) =>
+        r.from.toLowerCase() === from.toLowerCase() &&
+        r.to.toLowerCase() === to.toLowerCase(),
+    );
+    if (existingIdx >= 0) {
+      rules[existingIdx] = newRule;
+    } else if (from === "*" && to === "*") {
+      // Keep catch-all wildcard at the end so specific rules match first
+      rules.push(newRule);
+    } else {
+      const catchAllIdx = rules.findIndex((r) => r.from === "*" && r.to === "*");
+      if (catchAllIdx >= 0) {
+        rules.splice(catchAllIdx, 0, newRule);
+      } else {
+        rules.push(newRule);
+      }
+    }
+
+    policy.route_policies = rules;
+    writeFileSync(this.paths.policyPath, `${JSON.stringify(policy, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    this.audit.log("route_policy_updated", {
+      from,
+      to,
+      action: input.action,
+    });
+    return rules;
+  }
+
+  deleteRoutePolicy(from: string, to: string): RoutePolicyRule[] {
+    const fromTrim = from.trim();
+    const toTrim = to.trim();
+    const loaded = loadPolicy(this.paths.policyPath);
+    if (loaded.loadError || !loaded.config) {
+      throw new BusError(
+        "POLICY_CONFIG_ERROR",
+        `Cannot update policy.json because it failed to parse: ${loaded.loadError ?? "unknown error"}`,
+      );
+    }
+
+    const policy = structuredClone(loaded.config);
+    const rules: RoutePolicyRule[] = Array.isArray(policy.route_policies)
+      ? policy.route_policies.filter(
+          (r) =>
+            !(
+              r.from.toLowerCase() === fromTrim.toLowerCase() &&
+              r.to.toLowerCase() === toTrim.toLowerCase()
+            ),
+        )
+      : [];
+
+    policy.route_policies = rules;
+    writeFileSync(this.paths.policyPath, `${JSON.stringify(policy, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    this.audit.log("route_policy_deleted", {
+      from: fromTrim,
+      to: toTrim,
+    });
+    return rules;
   }
 }

@@ -90,7 +90,7 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
 
       // Verify all app_* tools strictly have visibility: ["app"]
       const appTools = tools.filter((t) => t.name.startsWith("app_"));
-      assert.equal(appTools.length, 8);
+      assert.equal(appTools.length, 10);
       for (const t of appTools) {
         assert.deepEqual(
           (t._meta?.ui as { visibility?: string[] })?.visibility,
@@ -177,6 +177,39 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
         (toggleRes.content as Array<{ text: string }>)[0]!.text,
       ) as { session: { accept_incoming: boolean } };
       assert.equal(toggled.session.accept_incoming, false);
+
+      // 8. Route Policies UI management (app_upsert_route_policy + app_delete_route_policy)
+      const upsertRes = await client.callTool({
+        name: "app_upsert_route_policy",
+        arguments: {
+          from: "repo-a",
+          to: "repo-b",
+          action: "ask",
+          reason: "UI_GATE_TEST",
+        },
+      });
+      assert.equal(upsertRes.isError, undefined);
+
+      const askSend = await client.callTool({
+        name: "bus_send",
+        arguments: {
+          conversation_id: "conv-a",
+          to_project: "repo-b",
+          topic: "gated-by-ui",
+          body: "Should be held by UI ask rule.",
+        },
+      });
+      const askPayload = JSON.parse(
+        (askSend.content as Array<{ text: string }>)[0]!.text,
+      ) as { delivery_state: string; hold_reason: string };
+      assert.equal(askPayload.delivery_state, "held_owner");
+      assert.equal(askPayload.hold_reason, "UI_GATE_TEST");
+
+      const delPolicyRes = await client.callTool({
+        name: "app_delete_route_policy",
+        arguments: { from: "repo-a", to: "repo-b" },
+      });
+      assert.equal(delPolicyRes.isError, undefined);
     } finally {
       await client.close();
     }

@@ -574,6 +574,20 @@ textarea {
   gap: 8px;
 }
 
+.policy-add-row {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: minmax(110px, 1fr) auto minmax(110px, 1fr) minmax(130px, 1fr) minmax(140px, 1.4fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+@media (max-width: 760px) {
+  .policy-add-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .table-wrap {
   border: 1px solid var(--border-1);
   border-radius: 8px;

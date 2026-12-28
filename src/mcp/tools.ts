@@ -532,6 +532,7 @@ export function createMessengerMcpServer(
             }))
             .sort((a, b) => a.alias.localeCompare(b.alias));
           const recentAudit = bus.readRecentAuditEvents(50);
+          const policyInfo = bus.getRoutePolicies();
           return {
             home_dir: bus.paths.homeDir,
             mirror_enabled: cfg.mirror.enabled,
@@ -539,6 +540,8 @@ export function createMessengerMcpServer(
             held_messages: heldMessages,
             sessions,
             projects,
+            route_policies: policyInfo.route_policies,
+            policy_load_error: policyInfo.load_error,
             recent_audit: recentAudit,
           };
         });
@@ -748,6 +751,50 @@ export function createMessengerMcpServer(
           delivery_mode: args.delivery_mode,
           projects: config.projects,
         });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_upsert_route_policy",
+    {
+      title: "Upsert Route Policy (Owner)",
+      description: "App-only: Add or update an allow / ask / deny route policy rule in policy.json.",
+      inputSchema: {
+        from: z.string().min(1),
+        to: z.string().min(1),
+        action: z.enum(["allow", "ask", "deny"]),
+        reason: z.string().max(200).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const rules = withBus((bus) => bus.upsertRoutePolicy(args));
+        return formatSuccess({ route_policies: rules });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_delete_route_policy",
+    {
+      title: "Delete Route Policy (Owner)",
+      description: "App-only: Remove a route policy rule from policy.json.",
+      inputSchema: {
+        from: z.string().min(1),
+        to: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const rules = withBus((bus) => bus.deleteRoutePolicy(args.from, args.to));
+        return formatSuccess({ route_policies: rules });
       } catch (err) {
         return formatError(err);
       }

@@ -70,6 +70,8 @@ describe("MCP Server Stdio Integration & Concurrent SQLite WAL Stress", () => {
       assert.ok(!modelVisibleTools.includes("app_dismiss_held"));
       assert.ok(!modelVisibleTools.includes("app_compose_message"));
       assert.ok(!modelVisibleTools.includes("app_cancel_delayed_message"));
+      assert.ok(!modelVisibleTools.includes("app_upsert_route_policy"));
+      assert.ok(!modelVisibleTools.includes("app_delete_route_policy"));
 
       // Register role on beta
       const regRes = await client.callTool({
