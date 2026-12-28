@@ -64,6 +64,7 @@ export class PushRouterEngine {
   private watcher: FSWatcher | null = null;
   private stopped = false;
   private lastSessionSyncMs = 0;
+  private lastRetentionRunMs = 0;
 
   constructor(options: {
     homeDir?: string;
@@ -388,6 +389,27 @@ export class PushRouterEngine {
       if (nowMs - this.lastSessionSyncMs >= 10_000) {
         this.lastSessionSyncMs = nowMs;
         await this.syncSessionMetadata();
+      }
+      // Run hourly retention archival & purge maintenance when enabled in config.json
+      if (nowMs - this.lastRetentionRunMs >= 3_600_000) {
+        this.lastRetentionRunMs = nowMs;
+        const retBus = new MessageBus(this.homeDir);
+        try {
+          if (retBus.getConfig().retention.auto_run_in_router) {
+            const retRes = retBus.runRetentionMaintenance({ dry_run: false });
+            if (
+              retRes.archived_thread_ids.length > 0 ||
+              retRes.purged_thread_ids.length > 0 ||
+              retRes.pruned_sessions_count > 0
+            ) {
+              this.log(
+                `Retention pass: archived=${retRes.archived_thread_ids.length} purged_threads=${retRes.purged_thread_ids.length} pruned_sessions=${retRes.pruned_sessions_count}`,
+              );
+            }
+          }
+        } finally {
+          retBus.close();
+        }
       }
     } catch (err) {
       this.log(`Tick error: ${err instanceof Error ? err.message : String(err)}`);

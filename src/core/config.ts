@@ -26,6 +26,13 @@ export const DEFAULT_CONFIG: AppConfig = {
     as_user: false,
     spawn_model: "flash",
   },
+  retention: {
+    archive_after_days: 30,
+    purge_after_days: 180,
+    auto_run_in_router: true,
+    export_markdown_before_purge: true,
+    prune_stale_sessions_after_days: 14,
+  },
 };
 
 export function loadConfig(configPath: string): AppConfig {
@@ -115,6 +122,34 @@ export function loadConfig(configPath: string): AppConfig {
         typeof parsed.router?.spawn_model === "string" && parsed.router.spawn_model.trim()
           ? parsed.router.spawn_model.trim()
           : DEFAULT_CONFIG.router.spawn_model,
+    },
+    retention: {
+      archive_after_days:
+        typeof parsed.retention?.archive_after_days === "number" &&
+        Number.isInteger(parsed.retention.archive_after_days) &&
+        parsed.retention.archive_after_days >= 0
+          ? parsed.retention.archive_after_days
+          : DEFAULT_CONFIG.retention.archive_after_days,
+      purge_after_days:
+        typeof parsed.retention?.purge_after_days === "number" &&
+        Number.isInteger(parsed.retention.purge_after_days) &&
+        parsed.retention.purge_after_days >= 0
+          ? parsed.retention.purge_after_days
+          : DEFAULT_CONFIG.retention.purge_after_days,
+      auto_run_in_router:
+        typeof parsed.retention?.auto_run_in_router === "boolean"
+          ? parsed.retention.auto_run_in_router
+          : DEFAULT_CONFIG.retention.auto_run_in_router,
+      export_markdown_before_purge:
+        typeof parsed.retention?.export_markdown_before_purge === "boolean"
+          ? parsed.retention.export_markdown_before_purge
+          : DEFAULT_CONFIG.retention.export_markdown_before_purge,
+      prune_stale_sessions_after_days:
+        typeof parsed.retention?.prune_stale_sessions_after_days === "number" &&
+        Number.isInteger(parsed.retention.prune_stale_sessions_after_days) &&
+        parsed.retention.prune_stale_sessions_after_days >= 0
+          ? parsed.retention.prune_stale_sessions_after_days
+          : DEFAULT_CONFIG.retention.prune_stale_sessions_after_days,
     },
   };
 }

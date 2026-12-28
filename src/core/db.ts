@@ -140,6 +140,35 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE sessions ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 4,
+    name: "thread_archival_and_guarded_retention_purge",
+    sql: `
+      ALTER TABLE threads ADD COLUMN archived_at TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_threads_archived_updated
+        ON threads (archived_at, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS retention_purge_guard (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        active INTEGER NOT NULL DEFAULT 0
+      );
+
+      INSERT OR IGNORE INTO retention_purge_guard (id, active) VALUES (1, 0);
+
+      -- Replace unconditional delete trigger with guarded trigger:
+      -- ad-hoc DELETEs remain strictly blocked; only owner retention purge inside
+      -- an explicit BEGIN IMMEDIATE transaction may prune expired archived rows.
+      DROP TRIGGER IF EXISTS trg_messages_immutable_delete;
+
+      CREATE TRIGGER trg_messages_immutable_delete
+        BEFORE DELETE ON messages
+        WHEN (SELECT active FROM retention_purge_guard WHERE id = 1) != 1
+      BEGIN
+        SELECT RAISE(ABORT, 'messages table is append-only; rows cannot be deleted outside owner retention purge');
+      END;
+    `,
+  },
 ];
 
 export function openBusDatabase(

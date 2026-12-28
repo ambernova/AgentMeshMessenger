@@ -71,9 +71,14 @@ Commands:
   status                              Show bus status, session count, unread & held counts
   projects [--group <name>]           List all configured & active projects (including empty ones)
   sessions [--project <alias>]        List registered Antigravity sessions
-  inbox [--project <alias>] [--all]   Inspect inbox messages (owner view includes held_owner)
+  inbox [--project <alias>] [--since <ISO>] [--until <ISO>] [--all]
+                                      Inspect inbox messages (owner view includes held_owner)
   read <MSG-ID | THR-ID>              Read full thread history (owner view, unredacted)
   approve <MSG-ID> [--by <name>]      Approve a held_owner message & reset thread hop_count
+  archive <THR-ID>                    Archive a completed thread out of active inbox
+  unarchive <THR-ID>                  Restore an archived thread back to active inbox
+  maintain [--dry-run] [--archive-days <N>] [--purge-days <N>]
+                                      Run archive & purge retention policy and reclaim WAL space
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
   install [--target <dir>] [--symlink] Install built plugin bundle into ~/.gemini/config/plugins/agy-messenger (copies by default so UI logo assets resolve cleanly)
@@ -382,9 +387,13 @@ async function main(): Promise<void> {
 
         case "inbox": {
           const project = getStringFlag(flags, "project");
+          const since = getStringFlag(flags, "since");
+          const until = getStringFlag(flags, "until");
           const showAll = Boolean(flags.all);
           const result = bus.getInbox({
             project,
+            since,
+            until,
             unread_only: !showAll,
             include_held: true,
             include_held_bodies: true,
@@ -449,6 +458,56 @@ async function main(): Promise<void> {
             console.log(
               `  Delivery state: ${result.delivery.state} | Thread ${result.thread.thread_id} hop_count reset to ${result.thread.hop_count}`,
             );
+          }
+          break;
+        }
+
+        case "archive": {
+          const threadId = positionals[0];
+          if (!threadId) {
+            throw new BusError("INVALID_INPUT", "Usage: agy-messenger archive <THR-ID>");
+          }
+          const res = bus.archiveThread(threadId, "owner-cli");
+          if (asJson) {
+            console.log(JSON.stringify(res, null, 2));
+          } else {
+            console.log(`Archived thread ${res.thread_id} at ${res.archived_at}.`);
+          }
+          break;
+        }
+
+        case "unarchive": {
+          const threadId = positionals[0];
+          if (!threadId) {
+            throw new BusError("INVALID_INPUT", "Usage: agy-messenger unarchive <THR-ID>");
+          }
+          const res = bus.unarchiveThread(threadId, "owner-cli");
+          if (asJson) {
+            console.log(JSON.stringify(res, null, 2));
+          } else {
+            console.log(`Unarchived thread ${res.thread_id}.`);
+          }
+          break;
+        }
+
+        case "maintain": {
+          const dryRun = Boolean(flags["dry-run"]);
+          const archiveDaysStr = getStringFlag(flags, "archive-days");
+          const purgeDaysStr = getStringFlag(flags, "purge-days");
+          const res = bus.runRetentionMaintenance({
+            dry_run: dryRun,
+            archive_after_days: archiveDaysStr !== undefined ? Number(archiveDaysStr) : undefined,
+            purge_after_days: purgeDaysStr !== undefined ? Number(purgeDaysStr) : undefined,
+          });
+          if (asJson) {
+            console.log(JSON.stringify(res, null, 2));
+          } else {
+            console.log(`Retention maintenance${dryRun ? " (DRY RUN)" : ""}:`);
+            console.log(`  Threads to archive / archived: ${res.archived_thread_ids.length}`);
+            console.log(`  Threads to purge / purged:     ${res.purged_thread_ids.length} (${res.purged_messages_count} messages)`);
+            console.log(`  Markdown exported pre-purge:   ${res.exported_before_purge_count}`);
+            console.log(`  Stale hidden sessions pruned:  ${res.pruned_sessions_count}`);
+            console.log(`  WAL/DB space reclaimed:        ${res.reclaimed_wal}`);
           }
           break;
         }

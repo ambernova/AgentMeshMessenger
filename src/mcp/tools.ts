@@ -201,6 +201,8 @@ export function createMessengerMcpServer(
         .describe("Explicit project alias (optional if conversation_id is provided)."),
       status: z.enum(MESSAGE_STATUSES).optional().describe("Filter by message status."),
       topic: z.string().min(1).optional().describe("Filter by exact topic."),
+      since: z.string().min(1).optional().describe("Optional ISO 8601 UTC lower bound on created_at."),
+      until: z.string().min(1).optional().describe("Optional ISO 8601 UTC upper bound on created_at."),
       unread_only: z
         .boolean()
         .optional()
@@ -533,9 +535,12 @@ export function createMessengerMcpServer(
             .sort((a, b) => a.alias.localeCompare(b.alias));
           const recentAudit = bus.readRecentAuditEvents(50);
           const policyInfo = bus.getRoutePolicies();
+          const storageStats = bus.getStorageStats();
           return {
             home_dir: bus.paths.homeDir,
             mirror_enabled: cfg.mirror.enabled,
+            retention: cfg.retention,
+            storage_stats: storageStats,
             threads,
             held_messages: heldMessages,
             sessions,
@@ -795,6 +800,77 @@ export function createMessengerMcpServer(
       try {
         const rules = withBus((bus) => bus.deleteRoutePolicy(args.from, args.to));
         return formatSuccess({ route_policies: rules });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_archive_thread",
+    {
+      title: "Archive or Unarchive Thread (Owner)",
+      description: "App-only: Archive a completed thread out of the active Inbox or restore an archived thread.",
+      inputSchema: {
+        thread_id: z.string().min(1),
+        archived: z.boolean(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const thread = withBus((bus) =>
+          args.archived
+            ? bus.archiveThread(args.thread_id, "owner-ui")
+            : bus.unarchiveThread(args.thread_id, "owner-ui"),
+        );
+        return formatSuccess({ thread });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_update_retention_config",
+    {
+      title: "Update Retention Policy (Owner)",
+      description: "App-only: Update archive_after_days, purge_after_days, and retention options in config.json.",
+      inputSchema: {
+        archive_after_days: z.number().int().min(0).max(3650).optional(),
+        purge_after_days: z.number().int().min(0).max(3650).optional(),
+        prune_stale_sessions_after_days: z.number().int().min(0).max(3650).optional(),
+        auto_run_in_router: z.boolean().optional(),
+        export_markdown_before_purge: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const cfg = withBus((bus) => bus.updateRetentionConfig(args));
+        return formatSuccess({ retention: cfg.retention });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_run_retention",
+    {
+      title: "Run Retention Maintenance (Owner)",
+      description: "App-only: Preview (dry_run) or execute thread archival, expired-archive purge, and WAL compaction.",
+      inputSchema: {
+        dry_run: z.boolean().optional().default(true),
+        archive_after_days: z.number().int().min(0).max(3650).optional(),
+        purge_after_days: z.number().int().min(0).max(3650).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const result = withBus((bus) => bus.runRetentionMaintenance(args));
+        return formatSuccess(result);
       } catch (err) {
         return formatError(err);
       }

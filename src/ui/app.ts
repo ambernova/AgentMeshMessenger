@@ -11,6 +11,7 @@ interface ThreadSummary {
   created_by_project: string;
   hop_count: number;
   max_hops: number;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
   message_count: number;
@@ -93,9 +94,40 @@ interface RoutePolicyRule {
   reason?: string;
 }
 
+interface RetentionConfig {
+  archive_after_days: number;
+  purge_after_days: number;
+  auto_run_in_router: boolean;
+  export_markdown_before_purge: boolean;
+  prune_stale_sessions_after_days: number;
+}
+
+interface StorageStats {
+  db_size_bytes: number;
+  wal_size_bytes: number;
+  total_threads: number;
+  active_threads: number;
+  archived_threads: number;
+  total_messages: number;
+  active_sessions: number;
+  hidden_subagent_sessions: number;
+}
+
+interface RetentionResult {
+  dry_run: boolean;
+  archived_thread_ids: string[];
+  purged_thread_ids: string[];
+  purged_messages_count: number;
+  exported_before_purge_count: number;
+  pruned_sessions_count: number;
+  reclaimed_wal: boolean;
+}
+
 interface SnapshotPayload {
   home_dir: string;
   mirror_enabled: boolean;
+  retention: RetentionConfig;
+  storage_stats: StorageStats;
   threads: ThreadSummary[];
   held_messages: MessageWithDelivery[];
   sessions: SessionWithState[];
@@ -111,20 +143,26 @@ interface ThreadDetailPayload {
     topic: string;
     hop_count: number;
     max_hops: number;
+    archived_at?: string | null;
   };
   messages: MessageWithDelivery[];
 }
 
 type ActiveTab = "inbox" | "approvals" | "sessions" | "audit";
-type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER";
+type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER" | "ARCHIVED";
+type DatePreset = "ALL" | "TODAY" | "THIS_WEEK" | "THIS_MONTH" | "CUSTOM";
 
 const state = {
   tab: "inbox" as ActiveTab,
   projectFilter: "ALL",
   statusFilter: "ALL" as StatusFilter,
+  datePreset: "ALL" as DatePreset,
+  customDateFrom: "",
+  customDateTo: "",
   selectedThreadId: null as string | null,
   snapshot: null as SnapshotPayload | null,
   threadDetail: null as ThreadDetailPayload | null,
+  lastRetentionResult: null as RetentionResult | null,
   composeOpen: false,
   busy: false,
   canUpdateContext: false,
@@ -177,6 +215,48 @@ function relTime(iso: string | null | undefined): string {
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
   return new Date(t).toLocaleDateString();
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function getDateWindow(): { startMs: number | null; endMs: number | null } {
+  const now = new Date();
+  if (state.datePreset === "TODAY") {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    return { startMs: start, endMs: null };
+  }
+  if (state.datePreset === "THIS_WEEK") {
+    // Start of local week (Monday 00:00)
+    const day = now.getDay();
+    const diffToMon = (day + 6) % 7;
+    const start = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - diffToMon,
+    ).getTime();
+    return { startMs: start, endMs: null };
+  }
+  if (state.datePreset === "THIS_MONTH") {
+    const start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    return { startMs: start, endMs: null };
+  }
+  if (state.datePreset === "CUSTOM") {
+    const startMs = state.customDateFrom
+      ? new Date(`${state.customDateFrom}T00:00:00`).getTime()
+      : null;
+    const endMs = state.customDateTo
+      ? new Date(`${state.customDateTo}T23:59:59.999`).getTime()
+      : null;
+    return {
+      startMs: startMs && !Number.isNaN(startMs) ? startMs : null,
+      endMs: endMs && !Number.isNaN(endMs) ? endMs : null,
+    };
+  }
+  return { startMs: null, endMs: null };
 }
 
 function showToast(text: string, isError = false, undoMsgId?: string): void {
@@ -423,19 +503,64 @@ async function handleDeleteRoutePolicy(from: string, to: string): Promise<void> 
   }
 }
 
+async function handleArchiveThread(threadId: string, archived: boolean): Promise<void> {
+  try {
+    await callAppTool("app_archive_thread", { thread_id: threadId, archived });
+    showToast(archived ? `Archived ${threadId}.` : `Restored ${threadId} to active inbox.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleRunRetention(dryRun: boolean): Promise<void> {
+  try {
+    const res = await callAppTool<RetentionResult>("app_run_retention", {
+      dry_run: dryRun,
+    });
+    state.lastRetentionResult = res;
+    showToast(
+      dryRun
+        ? `Dry run: ${res.archived_thread_ids.length} to archive, ${res.purged_thread_ids.length} to purge.`
+        : `Retention done: archived ${res.archived_thread_ids.length}, purged ${res.purged_thread_ids.length} thread(s).`,
+    );
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
 function getFilteredThreads(): ThreadSummary[] {
   const threads = state.snapshot?.threads ?? [];
+  const { startMs, endMs } = getDateWindow();
+
   return threads.filter((t) => {
+    const isArchived = Boolean(t.archived_at);
+    if (state.statusFilter === "ARCHIVED") {
+      if (!isArchived) return false;
+    } else if (isArchived) {
+      return false;
+    }
+
     if (
       state.projectFilter !== "ALL" &&
       !t.participants.includes(state.projectFilter)
     ) {
       return false;
     }
+
+    if (startMs !== null || endMs !== null) {
+      const updatedMs = Date.parse(t.updated_at);
+      if (!Number.isNaN(updatedMs)) {
+        if (startMs !== null && updatedMs < startMs) return false;
+        if (endMs !== null && updatedMs > endMs) return false;
+      }
+    }
+
     if (state.statusFilter === "UNREAD") {
       return t.unread_count > 0 || t.held_count > 0;
     }
-    if (state.statusFilter !== "ALL") {
+    if (state.statusFilter !== "ALL" && state.statusFilter !== "ARCHIVED") {
       return t.latest_status === state.statusFilter;
     }
     return true;
@@ -459,6 +584,14 @@ function renderInboxTab(): string {
     "PROPOSED",
     "AGREED",
     "NEEDS-OWNER",
+    "ARCHIVED",
+  ];
+  const datePresets: Array<{ id: DatePreset; label: string }> = [
+    { id: "ALL", label: "All Time" },
+    { id: "TODAY", label: "Today" },
+    { id: "THIS_WEEK", label: "This Week" },
+    { id: "THIS_MONTH", label: "This Month" },
+    { id: "CUSTOM", label: "Custom" },
   ];
 
   const threadCards =
@@ -563,6 +696,11 @@ function renderInboxTab(): string {
               ? `<button class="btn btn-sm" id="btn-attach-thread">Attach to Chat</button>`
               : ""
           }
+          ${
+            td.thread.archived_at
+              ? `<button class="btn btn-sm" data-archive-thread="${esc(td.thread.thread_id)}" data-archive-next="false">Unarchive</button>`
+              : `<button class="btn btn-sm" data-archive-thread="${esc(td.thread.thread_id)}" data-archive-next="true">Archive</button>`
+          }
         </div>
       </div>
       <div class="messages-scroll">${msgCards}</div>
@@ -619,6 +757,23 @@ function renderInboxTab(): string {
                 .join("")}
             </select>
           </div>
+          <div class="filter-pills">
+            ${datePresets
+              .map(
+                (dp) =>
+                  `<button class="pill ${state.datePreset === dp.id ? "active" : ""}" data-date-preset="${dp.id}">${dp.label}</button>`,
+              )
+              .join("")}
+          </div>
+          ${
+            state.datePreset === "CUSTOM"
+              ? `<div class="date-range-row">
+                  <input type="date" id="date-from" value="${esc(state.customDateFrom)}" aria-label="From date" />
+                  <span style="color:var(--fg-2)">&ndash;</span>
+                  <input type="date" id="date-to" value="${esc(state.customDateTo)}" aria-label="To date" />
+                </div>`
+              : ""
+          }
           <div class="filter-pills">
             ${filters
               .map(
@@ -865,6 +1020,81 @@ function renderSessionsTab(): string {
 
 function renderAuditTab(): string {
   const events = state.snapshot?.recent_audit ?? [];
+  const stats = state.snapshot?.storage_stats;
+  const ret = state.snapshot?.retention;
+  const lastRet = state.lastRetentionResult;
+
+  const statsHtml = stats
+    ? `
+      <div class="card-grid">
+        <div class="proj-card">
+          <div>
+            <div style="font-size:11px;color:var(--fg-2)">SQLite + WAL Size</div>
+            <div style="font-weight:600;font-size:14px">${esc(formatBytes(stats.db_size_bytes + stats.wal_size_bytes))}</div>
+          </div>
+          <span class="mono" style="color:var(--fg-2)">DB ${esc(formatBytes(stats.db_size_bytes))}</span>
+        </div>
+        <div class="proj-card">
+          <div>
+            <div style="font-size:11px;color:var(--fg-2)">Active / Archived Threads</div>
+            <div style="font-weight:600;font-size:14px">${stats.active_threads} / ${stats.archived_threads}</div>
+          </div>
+          <span class="mono" style="color:var(--fg-2)">${stats.total_messages} msgs</span>
+        </div>
+        <div class="proj-card">
+          <div>
+            <div style="font-size:11px;color:var(--fg-2)">Active / Hidden Sessions</div>
+            <div style="font-weight:600;font-size:14px">${stats.active_sessions} / ${stats.hidden_subagent_sessions}</div>
+          </div>
+          <span class="mono" style="color:var(--fg-2)">top-level</span>
+        </div>
+      </div>
+    `
+    : "";
+
+  const retFormHtml = ret
+    ? `
+      <form id="retention-form" class="retention-box">
+        <div class="retention-grid">
+          <div class="field">
+            <label>Archive completed threads after (days, 0=off)</label>
+            <input type="number" name="archive_after_days" min="0" max="3650" value="${ret.archive_after_days}" />
+          </div>
+          <div class="field">
+            <label>Purge archived threads after (days, 0=off)</label>
+            <input type="number" name="purge_after_days" min="0" max="3650" value="${ret.purge_after_days}" />
+          </div>
+          <div class="field">
+            <label>Prune hidden subagents after (days, 0=off)</label>
+            <input type="number" name="prune_stale_sessions_after_days" min="0" max="3650" value="${ret.prune_stale_sessions_after_days}" />
+          </div>
+        </div>
+        <div class="retention-actions">
+          <label class="check-label">
+            <input type="checkbox" name="auto_run_in_router" ${ret.auto_run_in_router ? "checked" : ""} />
+            Auto-run hourly in sidecar
+          </label>
+          <label class="check-label">
+            <input type="checkbox" name="export_markdown_before_purge" ${ret.export_markdown_before_purge ? "checked" : ""} />
+            Export Markdown before purge
+          </label>
+          <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+            <button type="submit" class="btn btn-sm">Save Policy</button>
+            <button type="button" class="btn btn-sm" id="btn-retention-dryrun">Preview (Dry Run)</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-retention-run">Run Now</button>
+          </div>
+        </div>
+        ${
+          lastRet
+            ? `<div class="mono" style="margin-top:6px;color:var(--fg-2)">
+                ${lastRet.dry_run ? "[DRY RUN]" : "[EXECUTED]"} archive=${lastRet.archived_thread_ids.length} thread(s), purge=${lastRet.purged_thread_ids.length} thread(s) (${lastRet.purged_messages_count} msgs, exported=${lastRet.exported_before_purge_count}), pruned_sessions=${lastRet.pruned_sessions_count}${lastRet.reclaimed_wal ? ", WAL compacted" : ""}
+              </div>`
+            : ""
+        }
+      </form>
+    `
+    : "";
+
   const rows =
     events.length === 0
       ? `<tr><td colspan="3" class="empty">No audit events recorded yet.</td></tr>`
@@ -891,17 +1121,25 @@ function renderAuditTab(): string {
 
   return `
     <div class="section-scroll">
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>When</th>
-              <th>Event</th>
-              <th>Metadata (payloads never logged)</th>
-            </tr>
-          </thead>
-          <tbody>${rows}</tbody>
-        </table>
+      <div>
+        <h3 class="section-title">Storage &amp; Retention Policy (Archive &rarr; Purge)</h3>
+        ${statsHtml}
+        ${retFormHtml}
+      </div>
+      <div>
+        <h3 class="section-title">Recent Audit Events</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>When</th>
+                <th>Event</th>
+                <th>Metadata (payloads never logged)</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
       </div>
     </div>
   `;
@@ -976,10 +1214,9 @@ function render(): void {
   if (!root) return;
 
   const heldCount = state.snapshot?.held_messages.length ?? 0;
-  const unreadCount = (state.snapshot?.threads ?? []).reduce(
-    (sum, t) => sum + t.unread_count,
-    0,
-  );
+  const unreadCount = (state.snapshot?.threads ?? [])
+    .filter((t) => !t.archived_at)
+    .reduce((sum, t) => sum + t.unread_count, 0);
   const sessionCount = state.snapshot?.sessions.length ?? 0;
 
   let tabBody = "";
@@ -1017,7 +1254,7 @@ function render(): void {
         Sessions <span class="count-pill">${sessionCount}</span>
       </button>
       <button class="tab-btn ${state.tab === "audit" ? "active" : ""}" data-tab="audit">
-        Audit Log
+        Audit &amp; Storage
       </button>
     </div>
     <div class="main">${tabBody}</div>
@@ -1084,11 +1321,96 @@ function bindEvents(): void {
     render();
   });
 
+  document.querySelectorAll<HTMLElement>("[data-date-preset]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.datePreset = el.dataset.datePreset as DatePreset;
+      const filtered = getFilteredThreads();
+      if (
+        filtered.length > 0 &&
+        !filtered.some((t) => t.thread_id === state.selectedThreadId)
+      ) {
+        void selectThread(filtered[0]!.thread_id);
+        return;
+      }
+      if (filtered.length === 0) {
+        state.selectedThreadId = null;
+        state.threadDetail = null;
+      }
+      render();
+    });
+  });
+
+  document.getElementById("date-from")?.addEventListener("change", (ev) => {
+    state.customDateFrom = (ev.target as HTMLInputElement).value;
+    render();
+  });
+
+  document.getElementById("date-to")?.addEventListener("change", (ev) => {
+    state.customDateTo = (ev.target as HTMLInputElement).value;
+    render();
+  });
+
   document.querySelectorAll<HTMLElement>("[data-status-filter]").forEach((el) => {
     el.addEventListener("click", () => {
       state.statusFilter = el.dataset.statusFilter as StatusFilter;
+      const filtered = getFilteredThreads();
+      if (
+        filtered.length > 0 &&
+        !filtered.some((t) => t.thread_id === state.selectedThreadId)
+      ) {
+        void selectThread(filtered[0]!.thread_id);
+        return;
+      }
+      if (filtered.length === 0) {
+        state.selectedThreadId = null;
+        state.threadDetail = null;
+      }
       render();
     });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-archive-thread]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tid = el.dataset.archiveThread;
+      const next = el.dataset.archiveNext === "true";
+      if (tid) void handleArchiveThread(tid, next);
+    });
+  });
+
+  document.getElementById("btn-retention-dryrun")?.addEventListener("click", () => {
+    void handleRunRetention(true);
+  });
+
+  document.getElementById("btn-retention-run")?.addEventListener("click", () => {
+    void handleRunRetention(false);
+  });
+
+  document.getElementById("retention-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const form = ev.target as HTMLFormElement;
+    const fd = new FormData(form);
+    const archiveDays = Number(fd.get("archive_after_days") ?? 30);
+    const purgeDays = Number(fd.get("purge_after_days") ?? 180);
+    const pruneSessDays = Number(fd.get("prune_stale_sessions_after_days") ?? 14);
+    const autoRun = form.querySelector<HTMLInputElement>('input[name="auto_run_in_router"]')?.checked ?? true;
+    const exportPre =
+      form.querySelector<HTMLInputElement>('input[name="export_markdown_before_purge"]')?.checked ?? true;
+
+    void (async () => {
+      try {
+        await callAppTool("app_update_retention_config", {
+          archive_after_days: archiveDays,
+          purge_after_days: purgeDays,
+          prune_stale_sessions_after_days: pruneSessDays,
+          auto_run_in_router: autoRun,
+          export_markdown_before_purge: exportPre,
+        });
+        showToast("Retention policy saved.");
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
   });
 
   document.querySelectorAll<HTMLElement>("[data-select-thread]").forEach((el) => {

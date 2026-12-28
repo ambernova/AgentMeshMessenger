@@ -48,6 +48,19 @@ export interface RouterConfig {
   spawn_model: string;
 }
 
+export interface RetentionConfig {
+  /** Archive completed (fully acked) threads older than N days (0 = disabled). */
+  archive_after_days: number;
+  /** Purge archived threads older than N days (0 = disabled). */
+  purge_after_days: number;
+  /** Automatically run retention maintenance periodically inside the Push Router sidecar. */
+  auto_run_in_router: boolean;
+  /** Export un-mirrored messages to append-only Markdown before purging from SQLite. */
+  export_markdown_before_purge: boolean;
+  /** Remove hidden subagent / archived session rows older than N days (0 = disabled). */
+  prune_stale_sessions_after_days: number;
+}
+
 export interface AppConfig {
   default_delivery_mode: EffectiveDeliveryMode;
   max_hops: number;
@@ -56,6 +69,7 @@ export interface AppConfig {
   projects: Record<string, ProjectConfig>;
   mirror: MirrorConfig;
   router: RouterConfig;
+  retention: RetentionConfig;
 }
 
 export interface BlockedPatternRule {
@@ -131,8 +145,30 @@ export interface ThreadRecord {
   created_by_project: string;
   hop_count: number;
   max_hops: number;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface StorageStats {
+  db_size_bytes: number;
+  wal_size_bytes: number;
+  total_threads: number;
+  active_threads: number;
+  archived_threads: number;
+  total_messages: number;
+  active_sessions: number;
+  hidden_subagent_sessions: number;
+}
+
+export interface RetentionResult {
+  dry_run: boolean;
+  archived_thread_ids: string[];
+  purged_thread_ids: string[];
+  purged_messages_count: number;
+  exported_before_purge_count: number;
+  pruned_sessions_count: number;
+  reclaimed_wal: boolean;
 }
 
 export interface MessageRecord {

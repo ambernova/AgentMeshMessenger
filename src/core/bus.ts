@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { AuditLogger } from "./audit.js";
 import {
@@ -24,10 +25,13 @@ import type {
   MessageWithDelivery,
   PolicyViolation,
   ProjectDirectoryEntry,
+  RetentionConfig,
+  RetentionResult,
   RoutePolicyAction,
   RoutePolicyRule,
   RouteRule,
   SessionRecord,
+  StorageStats,
   ThreadRecord,
 } from "./types.js";
 
@@ -94,6 +98,8 @@ export interface InboxQuery {
   conversation_id?: string;
   status?: MessageStatus;
   topic?: string;
+  since?: string;
+  until?: string;
   unread_only?: boolean;
   include_held?: boolean;
   /** Only true for human owner CLI / app-only UI; agents must never see held bodies */
@@ -190,6 +196,7 @@ export interface ThreadSummary {
   created_by_project: string;
   hop_count: number;
   max_hops: number;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
   message_count: number;
@@ -713,7 +720,9 @@ export class MessageBus {
           hopCount = existingThread.hop_count + 1;
           maxHops = existingThread.max_hops;
           this.db
-            .prepare("UPDATE threads SET hop_count = ?, updated_at = ? WHERE thread_id = ?")
+            .prepare(
+              "UPDATE threads SET hop_count = ?, archived_at = NULL, updated_at = ? WHERE thread_id = ?",
+            )
             .run(hopCount, now, threadId);
         } else {
           this.db
@@ -886,6 +895,14 @@ export class MessageBus {
     if (query.topic) {
       conditions.push("m.topic = ?");
       params.push(query.topic);
+    }
+    if (query.since) {
+      conditions.push("m.created_at >= ?");
+      params.push(query.since);
+    }
+    if (query.until) {
+      conditions.push("m.created_at <= ?");
+      params.push(query.until);
     }
     if (query.unread_only !== false) {
       conditions.push("d.state != 'acked'");
@@ -1546,11 +1563,32 @@ export class MessageBus {
   // Phase 3: Owner UI Control Plane Operations (App-Only / CLI Only)
   // ---------------------------------------------------------------------------
 
-  listThreadSummaries(limit = 100): ThreadSummary[] {
+  listThreadSummaries(
+    limit = 100,
+    options?: { includeArchived?: boolean; onlyArchived?: boolean; since?: string; until?: string },
+  ): ThreadSummary[] {
     const safeLimit = Math.min(Math.max(limit, 1), 300);
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options?.onlyArchived) {
+      conditions.push("archived_at IS NOT NULL");
+    } else if (options?.includeArchived === false) {
+      conditions.push("archived_at IS NULL");
+    }
+    if (options?.since) {
+      conditions.push("updated_at >= ?");
+      params.push(options.since);
+    }
+    if (options?.until) {
+      conditions.push("updated_at <= ?");
+      params.push(options.until);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const threads = this.db
-      .prepare("SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?")
-      .all(safeLimit) as unknown as ThreadRecord[];
+      .prepare(`SELECT * FROM threads ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params, safeLimit) as unknown as ThreadRecord[];
 
     const summaries: ThreadSummary[] = [];
     for (const thread of threads) {
@@ -1581,6 +1619,7 @@ export class MessageBus {
         created_by_project: thread.created_by_project,
         hop_count: thread.hop_count,
         max_hops: thread.max_hops,
+        archived_at: thread.archived_at ?? null,
         created_at: thread.created_at,
         updated_at: thread.updated_at,
         message_count: rows.length,
@@ -1724,9 +1763,11 @@ export class MessageBus {
           .prepare("SELECT * FROM threads WHERE thread_id = ?")
           .get(threadId) as unknown as ThreadRecord | undefined;
         if (existingThread) {
-          // Human owner intervention resets thread hop_count to 0
+          // Human owner intervention resets thread hop_count to 0 and unarchives if archived
           this.db
-            .prepare("UPDATE threads SET hop_count = 0, updated_at = ? WHERE thread_id = ?")
+            .prepare(
+              "UPDATE threads SET hop_count = 0, archived_at = NULL, updated_at = ? WHERE thread_id = ?",
+            )
             .run(now, threadId);
         } else {
           this.db
@@ -2184,5 +2225,366 @@ export class MessageBus {
       to: toTrim,
     });
     return rules;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Owner-Only Retention: Archival, Purge & Storage Stats
+  // ---------------------------------------------------------------------------
+
+  archiveThread(threadId: string, archivedBy = "owner"): ThreadRecord {
+    const now = new Date().toISOString();
+    const updated = withImmediateTransaction(this.db, () => {
+      const thread = this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as unknown as ThreadRecord | undefined;
+      if (!thread) {
+        throw new BusError("THREAD_NOT_FOUND", `Thread '${threadId}' not found.`);
+      }
+      const heldRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS c
+           FROM messages m
+           JOIN deliveries d ON d.message_id = m.id
+           WHERE m.thread_id = ? AND d.state = 'held_owner'`,
+        )
+        .get(threadId) as { c: number };
+      if (heldRow.c > 0) {
+        throw new BusError(
+          "THREAD_HAS_HELD_MESSAGES",
+          `Thread '${threadId}' has ${heldRow.c} held message(s); approve or dismiss them before archiving.`,
+        );
+      }
+
+      this.db
+        .prepare("UPDATE threads SET archived_at = COALESCE(archived_at, ?) WHERE thread_id = ?")
+        .run(now, threadId);
+      return this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as unknown as ThreadRecord;
+    });
+
+    this.audit.log("thread_archived", {
+      thread_id: threadId,
+      archived_by: archivedBy,
+    });
+    return updated;
+  }
+
+  unarchiveThread(threadId: string, unarchivedBy = "owner"): ThreadRecord {
+    const updated = withImmediateTransaction(this.db, () => {
+      const thread = this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as unknown as ThreadRecord | undefined;
+      if (!thread) {
+        throw new BusError("THREAD_NOT_FOUND", `Thread '${threadId}' not found.`);
+      }
+      this.db
+        .prepare("UPDATE threads SET archived_at = NULL WHERE thread_id = ?")
+        .run(threadId);
+      return this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as unknown as ThreadRecord;
+    });
+
+    this.audit.log("thread_unarchived", {
+      thread_id: threadId,
+      unarchived_by: unarchivedBy,
+    });
+    return updated;
+  }
+
+  getStorageStats(): StorageStats {
+    const safeSize = (p: string): number => {
+      try {
+        return existsSync(p) ? statSync(p).size : 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const threadCounts = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS active,
+                SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END) AS archived
+         FROM threads`,
+      )
+      .get() as { total: number; active: number | null; archived: number | null };
+
+    const msgCount = this.db
+      .prepare("SELECT COUNT(*) AS c FROM messages")
+      .get() as { c: number };
+
+    const sessCounts = this.db
+      .prepare(
+        `SELECT SUM(CASE WHEN is_subagent = 0 AND is_archived = 0 THEN 1 ELSE 0 END) AS active,
+                SUM(CASE WHEN is_subagent = 1 OR is_archived = 1 THEN 1 ELSE 0 END) AS hidden
+         FROM sessions`,
+      )
+      .get() as { active: number | null; hidden: number | null };
+
+    return {
+      db_size_bytes: safeSize(this.paths.dbPath),
+      wal_size_bytes: safeSize(`${this.paths.dbPath}-wal`),
+      total_threads: threadCounts.total ?? 0,
+      active_threads: threadCounts.active ?? 0,
+      archived_threads: threadCounts.archived ?? 0,
+      total_messages: msgCount.c ?? 0,
+      active_sessions: sessCounts.active ?? 0,
+      hidden_subagent_sessions: sessCounts.hidden ?? 0,
+    };
+  }
+
+  updateRetentionConfig(partial: Partial<RetentionConfig>): AppConfig {
+    const cfg = this.getConfig();
+    const next: RetentionConfig = { ...cfg.retention };
+
+    if (partial.archive_after_days !== undefined) {
+      if (!Number.isInteger(partial.archive_after_days) || partial.archive_after_days < 0) {
+        throw new BusError("INVALID_INPUT", "archive_after_days must be a non-negative integer.");
+      }
+      next.archive_after_days = partial.archive_after_days;
+    }
+    if (partial.purge_after_days !== undefined) {
+      if (!Number.isInteger(partial.purge_after_days) || partial.purge_after_days < 0) {
+        throw new BusError("INVALID_INPUT", "purge_after_days must be a non-negative integer.");
+      }
+      next.purge_after_days = partial.purge_after_days;
+    }
+    if (partial.prune_stale_sessions_after_days !== undefined) {
+      if (
+        !Number.isInteger(partial.prune_stale_sessions_after_days) ||
+        partial.prune_stale_sessions_after_days < 0
+      ) {
+        throw new BusError(
+          "INVALID_INPUT",
+          "prune_stale_sessions_after_days must be a non-negative integer.",
+        );
+      }
+      next.prune_stale_sessions_after_days = partial.prune_stale_sessions_after_days;
+    }
+    if (typeof partial.auto_run_in_router === "boolean") {
+      next.auto_run_in_router = partial.auto_run_in_router;
+    }
+    if (typeof partial.export_markdown_before_purge === "boolean") {
+      next.export_markdown_before_purge = partial.export_markdown_before_purge;
+    }
+
+    cfg.retention = next;
+    writeFileSync(this.paths.configPath, `${JSON.stringify(cfg, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    this.audit.log("retention_config_updated", { ...next });
+    return cfg;
+  }
+
+  /**
+   * Owner-controlled two-stage retention maintenance:
+   * 1. Archive fully-acked threads older than archive_after_days.
+   * 2. Export (optional) and purge archived fully-acked threads older than purge_after_days.
+   * 3. Prune stale hidden subagent / archived session rows older than prune_stale_sessions_after_days.
+   * 4. Reclaim WAL/DB space on disk when rows were purged.
+   */
+  runRetentionMaintenance(options?: {
+    dry_run?: boolean;
+    now_iso?: string;
+    archive_after_days?: number;
+    purge_after_days?: number;
+    prune_stale_sessions_after_days?: number;
+  }): RetentionResult {
+    const cfg = this.getConfig();
+    const dryRun = Boolean(options?.dry_run);
+    const nowMs = options?.now_iso ? Date.parse(options.now_iso) : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const archiveDays =
+      options?.archive_after_days ?? cfg.retention.archive_after_days;
+    const purgeDays =
+      options?.purge_after_days ?? cfg.retention.purge_after_days;
+    const pruneSessionDays =
+      options?.prune_stale_sessions_after_days ??
+      cfg.retention.prune_stale_sessions_after_days;
+
+    const result: RetentionResult = {
+      dry_run: dryRun,
+      archived_thread_ids: [],
+      purged_thread_ids: [],
+      purged_messages_count: 0,
+      exported_before_purge_count: 0,
+      pruned_sessions_count: 0,
+      reclaimed_wal: false,
+    };
+
+    // Stage 1: Archive fully-acked threads older than archiveDays
+    if (archiveDays > 0) {
+      const archiveCutoff = new Date(nowMs - archiveDays * 86_400_000).toISOString();
+      const archivable = this.db
+        .prepare(
+          `SELECT t.thread_id
+           FROM threads t
+           WHERE t.archived_at IS NULL
+             AND t.updated_at <= ?
+             AND NOT EXISTS (
+               SELECT 1
+               FROM messages m
+               JOIN deliveries d ON d.message_id = m.id
+               WHERE m.thread_id = t.thread_id
+                 AND d.state != 'acked'
+             )
+           ORDER BY t.updated_at ASC`,
+        )
+        .all(archiveCutoff) as Array<{ thread_id: string }>;
+
+      result.archived_thread_ids = archivable.map((r) => r.thread_id);
+
+      if (!dryRun && result.archived_thread_ids.length > 0) {
+        withImmediateTransaction(this.db, () => {
+          const stmt = this.db.prepare(
+            "UPDATE threads SET archived_at = ? WHERE thread_id = ? AND archived_at IS NULL",
+          );
+          for (const tid of result.archived_thread_ids) {
+            stmt.run(nowIso, tid);
+          }
+        });
+      }
+    }
+
+    // Stage 2: Purge archived, fully-acked threads whose archived_at <= purgeCutoff
+    if (purgeDays > 0) {
+      const purgeCutoff = new Date(nowMs - purgeDays * 86_400_000).toISOString();
+      const purgeable = this.db
+        .prepare(
+          `SELECT t.thread_id
+           FROM threads t
+           WHERE t.archived_at IS NOT NULL
+             AND t.archived_at <= ?
+             AND NOT EXISTS (
+               SELECT 1
+               FROM messages m
+               JOIN deliveries d ON d.message_id = m.id
+               WHERE m.thread_id = t.thread_id
+                 AND d.state != 'acked'
+             )
+           ORDER BY t.archived_at ASC`,
+        )
+        .all(purgeCutoff) as Array<{ thread_id: string }>;
+
+      result.purged_thread_ids = purgeable.map((r) => r.thread_id);
+
+      if (result.purged_thread_ids.length > 0) {
+        // Count messages and optionally export un-mirrored messages before deletion
+        const archiveExportRoot =
+          cfg.mirror.root_dir ?? join(this.paths.homeDir, "archive");
+        for (const tid of result.purged_thread_ids) {
+          const rows = this.db
+            .prepare(`${JOINED_SELECT} WHERE m.thread_id = ? ORDER BY m.seq ASC`)
+            .all(tid) as unknown as JoinedMessageRow[];
+          result.purged_messages_count += rows.length;
+
+          if (!dryRun && cfg.retention.export_markdown_before_purge) {
+            for (const row of rows) {
+              if (!row.mr_file_path) {
+                const mapped = mapJoinedRow(row);
+                writeAppendOnlyMarkdown(mapped.message, cfg, {
+                  rootDir: archiveExportRoot,
+                  channel: "purged-archive",
+                });
+                result.exported_before_purge_count++;
+              }
+            }
+          }
+        }
+
+        if (!dryRun) {
+          withImmediateTransaction(this.db, () => {
+            this.db.prepare("UPDATE retention_purge_guard SET active = 1 WHERE id = 1").run();
+            try {
+              const delReceipts = this.db.prepare(
+                "DELETE FROM injection_receipts WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?)",
+              );
+              const delMirrors = this.db.prepare(
+                "DELETE FROM mirror_records WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?)",
+              );
+              const delDeliveries = this.db.prepare(
+                "DELETE FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?)",
+              );
+              const delMessages = this.db.prepare(
+                "DELETE FROM messages WHERE thread_id = ?",
+              );
+              const delThread = this.db.prepare(
+                "DELETE FROM threads WHERE thread_id = ?",
+              );
+
+              for (const tid of result.purged_thread_ids) {
+                delReceipts.run(tid);
+                delMirrors.run(tid);
+                delDeliveries.run(tid);
+                delMessages.run(tid);
+                delThread.run(tid);
+              }
+            } finally {
+              this.db.prepare("UPDATE retention_purge_guard SET active = 0 WHERE id = 1").run();
+            }
+          });
+        }
+      }
+    }
+
+    // Stage 3: Prune stale hidden subagent / archived session rows
+    if (pruneSessionDays > 0) {
+      const sessCutoff = new Date(nowMs - pruneSessionDays * 86_400_000).toISOString();
+      const staleCountRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM sessions
+           WHERE (is_subagent = 1 OR is_archived = 1) AND last_seen_at <= ?`,
+        )
+        .get(sessCutoff) as { c: number };
+      result.pruned_sessions_count = staleCountRow.c ?? 0;
+
+      if (!dryRun && result.pruned_sessions_count > 0) {
+        withImmediateTransaction(this.db, () => {
+          this.db
+            .prepare(
+              `DELETE FROM sessions
+               WHERE (is_subagent = 1 OR is_archived = 1) AND last_seen_at <= ?`,
+            )
+            .run(sessCutoff);
+        });
+      }
+    }
+
+    // Stage 4: Reclaim WAL & DB space on disk
+    if (
+      !dryRun &&
+      (result.purged_messages_count > 0 || result.pruned_sessions_count > 0)
+    ) {
+      try {
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        if (result.purged_messages_count > 0) {
+          this.db.exec("VACUUM;");
+        }
+        result.reclaimed_wal = true;
+      } catch {
+        // Non-fatal if another reader holds a brief WAL lock
+      }
+    }
+
+    if (
+      !dryRun &&
+      (result.archived_thread_ids.length > 0 ||
+        result.purged_thread_ids.length > 0 ||
+        result.pruned_sessions_count > 0)
+    ) {
+      this.audit.log("retention_maintenance_completed", {
+        archived_threads: result.archived_thread_ids.length,
+        purged_threads: result.purged_thread_ids.length,
+        purged_messages: result.purged_messages_count,
+        exported_before_purge: result.exported_before_purge_count,
+        pruned_sessions: result.pruned_sessions_count,
+      });
+    }
+
+    return result;
   }
 }
