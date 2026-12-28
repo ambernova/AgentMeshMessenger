@@ -32,6 +32,8 @@ function formatClientDisplayName(clientType: string): string {
   switch (clientType) {
     case "claude-code":
       return "Claude Code";
+    case "claude-desktop":
+      return "Claude Desktop";
     case "codex":
       return "Codex";
     case "cursor":

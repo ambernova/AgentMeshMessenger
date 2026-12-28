@@ -1079,11 +1079,13 @@ function renderSessionsTab(): string {
                 ? "AGY"
                 : clientType === "claude-code"
                   ? "Claude"
-                  : clientType === "codex"
-                    ? "Codex"
-                    : clientType === "cursor"
-                      ? "Cursor"
-                      : clientType.toUpperCase();
+                  : clientType === "claude-desktop"
+                    ? "Claude Desktop"
+                    : clientType === "codex"
+                      ? "Codex"
+                      : clientType === "cursor"
+                        ? "Cursor"
+                        : clientType.toUpperCase();
             const dotClass = isExternal
               ? "idle"
               : s.run_state === "RUN_STATE_IDLE"

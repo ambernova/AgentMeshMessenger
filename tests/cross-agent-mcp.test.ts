@@ -252,6 +252,38 @@ describe("Cross-Agent MCP Support (Claude Code / Codex <-> Antigravity)", () => 
     assert.equal(parsedCodex.agent_only, true);
     assert.ok(parsedCodex.args.includes("--client"));
     assert.ok(parsedCodex.args.includes("codex"));
+
+    // setup-client claude-desktop emits absolute node path, --cwd, --role, and config_path
+    const desktopSetup = spawnSync(
+      process.execPath,
+      [
+        cliBin,
+        "setup-client",
+        "claude-desktop",
+        "--cwd",
+        "/ws/repo-a",
+        "--role",
+        "coordinator",
+        "--json",
+        "--data-dir",
+        tempHome,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(desktopSetup.status, 0, desktopSetup.stderr);
+    const parsedDesktop = JSON.parse(desktopSetup.stdout) as {
+      client: string;
+      command: string;
+      agent_only: boolean;
+      config_path: string;
+      args: string[];
+    };
+    assert.equal(parsedDesktop.client, "claude-desktop");
+    assert.equal(parsedDesktop.command, process.execPath);
+    assert.equal(parsedDesktop.agent_only, true);
+    assert.ok(parsedDesktop.config_path.endsWith("claude_desktop_config.json"));
+    assert.ok(parsedDesktop.args.includes("--role"));
+    assert.ok(parsedDesktop.args.includes("coordinator"));
   });
 
   it("builds and installs valid tri-platform native plugin bundles (Antigravity, Claude Code, Codex) and runs Codex hook", () => {

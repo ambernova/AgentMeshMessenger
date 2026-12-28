@@ -96,8 +96,9 @@ node dist/cli.mjs install-sidecar
   codex plugin marketplace add ./dist/plugins/codex-marketplace
   codex plugin add agent-mesh-messenger@agent-mesh-messenger-local
   ```
-- **Cursor / Manual MCP Setup:**
+- **Claude Desktop (Chat tab) / Cursor / Manual MCP Setup:**
   ```bash
+  agent-mesh-messenger setup-client claude-desktop --cwd /path/to/workspace --role coordinator
   agent-mesh-messenger setup-client cursor
   agent-mesh-messenger setup-client claude
   agent-mesh-messenger setup-client codex

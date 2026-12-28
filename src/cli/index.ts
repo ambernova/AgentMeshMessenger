@@ -85,7 +85,7 @@ Commands:
   stats [--today|--week|--month|--all] [--since <ISO>] [--until <ISO>] [--project <alias>] [--no-archived] [--export <csv|json>]
                                       Show workflow analytics, latency breakdown & bars in terminal
   ui [--port <port>] [--no-open]      Launch local loopback web UI (127.0.0.1) for Inbox & Analytics
-  setup-client <claude|codex|cursor|mcp>
+  setup-client <claude|claude-desktop|codex|cursor|mcp> [--cwd <dir>] [--role <role>]
                                       Print locked-down agent-only MCP config snippet for external AI clients
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
@@ -466,23 +466,41 @@ async function runUiServer(
 
 function runSetupClient(
   targetRaw: string | undefined,
+  flags: Record<string, string | boolean>,
   dataDir: string | undefined,
   asJson: boolean,
 ): void {
   const target = (targetRaw ?? "").trim().toLowerCase();
-  const validTargets = new Set(["claude", "claude-code", "codex", "cursor", "mcp"]);
+  const validTargets = new Set([
+    "claude",
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    "cursor",
+    "mcp",
+  ]);
   if (!validTargets.has(target)) {
     throw new BusError(
       "INVALID_INPUT",
-      "Usage: agy-messenger setup-client <claude|codex|cursor|mcp>",
+      "Usage: agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp> [--cwd <dir>] [--role <role>]",
     );
   }
 
   const pluginBinDir = join(homedir(), ".gemini", "config", "plugins", "agy-messenger", "bin");
+  const claudePluginBinDir = join(
+    homedir(),
+    ".claude",
+    "plugins",
+    "agent-mesh-messenger",
+    "bin",
+  );
   const scriptDir = dirname(resolve(process.argv[1] ?? "."));
-  const mcpServerPath = existsSync(join(pluginBinDir, "mcp-server.mjs"))
-    ? join(pluginBinDir, "mcp-server.mjs")
-    : join(scriptDir, "mcp-server.mjs");
+  const mcpServerPath =
+    target === "claude-desktop" && existsSync(join(claudePluginBinDir, "mcp-server.mjs"))
+      ? join(claudePluginBinDir, "mcp-server.mjs")
+      : existsSync(join(pluginBinDir, "mcp-server.mjs"))
+        ? join(pluginBinDir, "mcp-server.mjs")
+        : join(scriptDir, "mcp-server.mjs");
   const claudeHookPath = existsSync(join(pluginBinDir, "hook-claude.mjs"))
     ? join(pluginBinDir, "hook-claude.mjs")
     : join(scriptDir, "hook-claude.mjs");
@@ -490,19 +508,67 @@ function runSetupClient(
   const normalizedClient =
     target === "claude" || target === "claude-code" ? "claude-code" : target;
   const serverArgs = [mcpServerPath, "--client", normalizedClient];
+
+  const cwdFlag = getStringFlag(flags, "cwd");
+  const roleFlag = getStringFlag(flags, "role");
+  if (cwdFlag) {
+    serverArgs.push("--cwd", resolve(expandTilde(cwdFlag)));
+  } else if (normalizedClient === "claude-desktop") {
+    serverArgs.push("--cwd", process.cwd());
+  }
+  if (roleFlag) {
+    serverArgs.push("--role", roleFlag);
+  } else if (normalizedClient === "claude-desktop") {
+    serverArgs.push("--role", "coordinator");
+  }
   if (dataDir) {
     serverArgs.push("--data-dir", resolve(expandTilde(dataDir)));
   }
+
+  // GUI desktop apps launched from Finder/Start Menu may lack Homebrew/nvm PATH;
+  // use the absolute node executable path for claude-desktop.
+  const nodeCommand =
+    normalizedClient === "claude-desktop" ? process.execPath : "node";
+
+  const claudeDesktopConfigPath =
+    process.platform === "darwin"
+      ? join(
+          homedir(),
+          "Library",
+          "Application Support",
+          "Claude",
+          "claude_desktop_config.json",
+        )
+      : process.platform === "win32"
+        ? join(
+            process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"),
+            "Claude",
+            "claude_desktop_config.json",
+          )
+        : join(homedir(), ".config", "Claude", "claude_desktop_config.json");
 
   if (asJson) {
     console.log(
       JSON.stringify(
         {
           client: normalizedClient,
-          command: "node",
+          command: nodeCommand,
           args: serverArgs,
           agent_only: true,
-          ...(normalizedClient === "claude-code" ? { hook_command: `node ${claudeHookPath}` } : {}),
+          ...(normalizedClient === "claude-code"
+            ? { hook_command: `node ${claudeHookPath}` }
+            : {}),
+          ...(normalizedClient === "claude-desktop"
+            ? {
+                config_path: claudeDesktopConfigPath,
+                mcpServers: {
+                  "agent-mesh": {
+                    command: nodeCommand,
+                    args: serverArgs,
+                  },
+                },
+              }
+            : {}),
         },
         null,
         2,
@@ -511,11 +577,34 @@ function runSetupClient(
     return;
   }
 
-  console.log(`Setup snippet for ${normalizedClient} (locked-down --agent-only mode, no owner app_* tools):\n`);
-  if (normalizedClient === "claude-code") {
+  console.log(
+    `Setup snippet for ${normalizedClient} (locked-down --agent-only mode, no owner app_* tools):\n`,
+  );
+  if (normalizedClient === "claude-desktop") {
+    console.log(
+      `Add to Claude Desktop config (${claudeDesktopConfigPath}):\n(Open via Claude Desktop -> Settings -> Developer -> Edit Config)\n`,
+    );
+    console.log(
+      JSON.stringify(
+        {
+          mcpServers: {
+            "agent-mesh": {
+              command: nodeCommand,
+              args: serverArgs,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    console.log(
+      "\nTip: Pass --cwd /path/to/repo --role coordinator to bind Claude Desktop Chat to a specific project or coordinator workspace.",
+    );
+  } else if (normalizedClient === "claude-code") {
     console.log("1) Register MCP server via Claude Code CLI:");
     console.log(
-      `   claude mcp add --scope user agy-messenger -- node ${serverArgs.map((a) => (a.includes(" ") ? JSON.stringify(a) : a)).join(" ")}`,
+      `   claude mcp add --scope user agent-mesh -- node ${serverArgs.map((a) => (a.includes(" ") ? JSON.stringify(a) : a)).join(" ")}`,
     );
     console.log("\n2) Optional: auto-inject unread messages on Claude Code turns (~/.claude/settings.json):");
     console.log(
@@ -537,10 +626,10 @@ function runSetupClient(
   } else if (normalizedClient === "codex") {
     console.log("1) Register MCP server via Codex CLI:");
     console.log(
-      `   codex mcp add agy-messenger -- node ${serverArgs.map((a) => (a.includes(" ") ? JSON.stringify(a) : a)).join(" ")}`,
+      `   codex mcp add agent-mesh -- node ${serverArgs.map((a) => (a.includes(" ") ? JSON.stringify(a) : a)).join(" ")}`,
     );
     console.log("\n   Or add to ~/.codex/config.toml:");
-    console.log(`[mcp_servers.agy-messenger]`);
+    console.log(`[mcp_servers.agent-mesh]`);
     console.log(`command = "node"`);
     console.log(`args = ${JSON.stringify(serverArgs)}`);
   } else {
@@ -549,7 +638,7 @@ function runSetupClient(
       JSON.stringify(
         {
           mcpServers: {
-            "agy-messenger": {
+            "agent-mesh": {
               command: "node",
               args: serverArgs,
             },
@@ -562,7 +651,7 @@ function runSetupClient(
   }
   console.log("\nNotes:");
   console.log("  - Messages sent to Antigravity projects wake idle Antigravity sessions via the Push Router.");
-  console.log("  - Owner approvals, Route Policies & Analytics remain gated to Antigravity Desktop or `agy-messenger ui`.");
+  console.log("  - Owner approvals, Route Policies & Analytics remain gated to Antigravity Desktop or `agent-mesh-messenger ui`.");
 }
 
 async function main(): Promise<void> {
@@ -617,7 +706,7 @@ async function main(): Promise<void> {
     }
 
     if (command === "setup-client") {
-      runSetupClient(positionals[0], dataDir, asJson);
+      runSetupClient(positionals[0], flags, dataDir, asJson);
       return;
     }
 
