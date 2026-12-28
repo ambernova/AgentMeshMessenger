@@ -150,13 +150,13 @@ interface ThreadDetailPayload {
 
 type ActiveTab = "inbox" | "approvals" | "sessions" | "audit";
 type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER" | "ARCHIVED";
-type DatePreset = "ALL" | "TODAY" | "THIS_WEEK" | "THIS_MONTH" | "CUSTOM";
+type DatePreset = "TODAY" | "THIS_WEEK" | "THIS_MONTH" | "CUSTOM" | "ALL";
 
 const state = {
   tab: "inbox" as ActiveTab,
   projectFilter: "ALL",
   statusFilter: "ALL" as StatusFilter,
-  datePreset: "ALL" as DatePreset,
+  datePreset: "TODAY" as DatePreset,
   customDateFrom: "",
   customDateTo: "",
   selectedThreadId: null as string | null,
@@ -587,16 +587,23 @@ function renderInboxTab(): string {
     "ARCHIVED",
   ];
   const datePresets: Array<{ id: DatePreset; label: string }> = [
-    { id: "ALL", label: "All Time" },
     { id: "TODAY", label: "Today" },
     { id: "THIS_WEEK", label: "This Week" },
     { id: "THIS_MONTH", label: "This Month" },
     { id: "CUSTOM", label: "Custom" },
+    { id: "ALL", label: "All Time" },
   ];
 
   const threadCards =
     threads.length === 0
-      ? `<div class="empty">No matching threads.</div>`
+      ? `<div class="empty">
+           <div>No matching threads${state.datePreset !== "ALL" ? " in this date range" : ""}.</div>
+           ${
+             state.datePreset !== "ALL"
+               ? `<button class="btn btn-sm" style="margin-top:8px" data-date-preset="ALL">Show All Time</button>`
+               : ""
+           }
+         </div>`
       : threads
           .map((t) => {
             const selected = t.thread_id === state.selectedThreadId ? "selected" : "";
@@ -1613,7 +1620,10 @@ async function boot(): Promise<void> {
     if (a.tab && ["inbox", "approvals", "sessions", "audit"].includes(a.tab)) {
       state.tab = a.tab;
     }
-    if (a.thread_id) state.selectedThreadId = a.thread_id;
+    if (a.thread_id) {
+      state.selectedThreadId = a.thread_id;
+      state.datePreset = "ALL";
+    }
     render();
   };
 
@@ -1624,7 +1634,10 @@ async function boot(): Promise<void> {
     if (sc?.tab && ["inbox", "approvals", "sessions", "audit"].includes(sc.tab)) {
       state.tab = sc.tab;
     }
-    if (sc?.thread_id) state.selectedThreadId = sc.thread_id;
+    if (sc?.thread_id) {
+      state.selectedThreadId = sc.thread_id;
+      state.datePreset = "ALL";
+    }
     void refreshAll(true);
   };
 
