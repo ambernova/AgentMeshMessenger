@@ -1213,6 +1213,11 @@ function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
 
+  // Preserve scroll positions across periodic refreshes
+  const savedThreadScroll = root.querySelector<HTMLElement>(".thread-list")?.scrollTop ?? 0;
+  const savedMessagesScroll = root.querySelector<HTMLElement>(".messages-scroll")?.scrollTop ?? 0;
+  const savedSectionScroll = root.querySelector<HTMLElement>(".section-scroll")?.scrollTop ?? 0;
+
   const heldCount = state.snapshot?.held_messages.length ?? 0;
   const unreadCount = (state.snapshot?.threads ?? [])
     .filter((t) => !t.archived_at)
@@ -1268,6 +1273,13 @@ function render(): void {
         : ""
     }
   `;
+
+  const nextThreadList = root.querySelector<HTMLElement>(".thread-list");
+  if (nextThreadList) nextThreadList.scrollTop = savedThreadScroll;
+  const nextMessagesScroll = root.querySelector<HTMLElement>(".messages-scroll");
+  if (nextMessagesScroll) nextMessagesScroll.scrollTop = savedMessagesScroll;
+  const nextSectionScroll = root.querySelector<HTMLElement>(".section-scroll");
+  if (nextSectionScroll) nextSectionScroll.scrollTop = savedSectionScroll;
 
   bindEvents();
 }

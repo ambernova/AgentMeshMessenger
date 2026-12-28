@@ -242,10 +242,11 @@ html, body {
 
 /* Split View for Inbox & Threads */
 .split {
+  flex: 1;
   display: grid;
   grid-template-columns: minmax(250px, 340px) 1fr;
-  height: 100%;
   min-height: 0;
+  overflow: hidden;
 }
 
 @media (max-width: 700px) {
@@ -260,10 +261,12 @@ html, body {
   flex-direction: column;
   border-right: 1px solid var(--border-1);
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-1);
 }
 
 .filters {
+  flex-shrink: 0;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border-2);
   display: flex;
@@ -360,6 +363,7 @@ textarea {
 
 .thread-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 6px;
   display: flex;
@@ -368,6 +372,7 @@ textarea {
 }
 
 .thread-card {
+  flex-shrink: 0;
   padding: 9px 10px;
   border-radius: 7px;
   border: 1px solid transparent;
@@ -450,10 +455,12 @@ textarea {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-1);
 }
 
 .detail-header {
+  flex-shrink: 0;
   padding: 10px 14px;
   border-bottom: 1px solid var(--border-1);
   background: var(--bg-2);
@@ -477,6 +484,7 @@ textarea {
 
 .messages-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 12px 14px;
   display: flex;
@@ -485,6 +493,7 @@ textarea {
 }
 
 .msg-card {
+  flex-shrink: 0;
   border: 1px solid var(--border-1);
   border-radius: 8px;
   background: var(--bg-2);
@@ -554,6 +563,7 @@ textarea {
 }
 
 .reply-box {
+  flex-shrink: 0;
   padding: 10px 14px;
   border-top: 1px solid var(--border-1);
   background: var(--bg-2);
@@ -583,11 +593,52 @@ textarea {
 /* Full Scrollable Sections (Approvals, Sessions, Audit) */
 .section-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* Always-clear scrollbars in scrollable panes */
+.thread-list > *,
+.messages-scroll > *,
+.section-scroll > * {
+  flex-shrink: 0;
+}
+
+.thread-list,
+.messages-scroll,
+.section-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-1) transparent;
+}
+
+.thread-list::-webkit-scrollbar,
+.messages-scroll::-webkit-scrollbar,
+.section-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.thread-list::-webkit-scrollbar-track,
+.messages-scroll::-webkit-scrollbar-track,
+.section-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thread-list::-webkit-scrollbar-thumb,
+.messages-scroll::-webkit-scrollbar-thumb,
+.section-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-1);
+  border-radius: 4px;
+}
+
+.thread-list::-webkit-scrollbar-thumb:hover,
+.messages-scroll::-webkit-scrollbar-thumb:hover,
+.section-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--fg-3);
 }
 
 .section-title {
