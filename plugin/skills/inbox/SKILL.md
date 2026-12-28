@@ -8,7 +8,7 @@ description: >-
 
 # Open Project Inbox (`/inbox`)
 
-Immediately open the **Inter-Project Inbox** MCP App in the right side pane scoped to the current workspace's project alias.
+Immediately open the **AgentMesh Inbox** MCP App in the right side pane scoped to the current workspace's project alias.
 
 ## Steps
 
@@ -20,4 +20,4 @@ Immediately open the **Inter-Project Inbox** MCP App in the right side pane scop
    - `sessions` → call `bus_open_inbox` with `project: "<current-project>"`, `tab: "sessions"`.
    - `analytics` → call `bus_open_inbox` with `project: "<current-project>"`, `tab: "analytics"`.
    - `audit` → call `bus_open_inbox` with `project: "<current-project>"`, `tab: "audit"`.
-3. Reply in **1–2 concise sentences** summarizing the returned counts (threads, unread, held approvals) and letting the user know the **Inter-Project Inbox** side pane is open. Do not attempt to approve held messages yourself.
+3. Reply in **1–2 concise sentences** summarizing the returned counts (threads, unread, held approvals) and letting the user know the **AgentMesh Inbox** side pane is open. Do not attempt to approve held messages yourself.

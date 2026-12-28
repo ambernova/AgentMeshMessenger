@@ -20,12 +20,12 @@ const INBOX_ENTRYPOINT_META = {
     entrypoints: [
       {
         type: "aux_pane",
-        title: "Inter-Project Inbox",
+        title: "AgentMesh Inbox",
         hideFloatingComposer: true,
       },
       {
         type: "global",
-        title: "Inter-Project Inbox",
+        title: "AgentMesh Inbox",
       },
     ],
   },
@@ -476,9 +476,9 @@ export function createMessengerMcpServer(
     "inter-project-inbox-ui",
     INBOX_APP_URI,
     {
-      title: "Inter-Project Messenger Inbox",
+      title: "AgentMesh Inbox",
       description:
-        "Unified cross-project inbox, NEEDS-OWNER approval queue, session roster, and owner quick-compose UI.",
+        "Unified cross-agent inbox, NEEDS-OWNER approval queue, session roster, route policies, and workflow analytics UI.",
       mimeType: INBOX_APP_MIME,
       _meta: {
         ui: {
@@ -502,9 +502,9 @@ export function createMessengerMcpServer(
   server.registerTool(
     "bus_open_inbox",
     {
-      title: "Inter-Project Inbox",
+      title: "AgentMesh Inbox",
       description:
-        "Open the interactive Inter-Project Messenger Inbox UI in the side pane or global sidebar, optionally scoped to messages from and to a specific project.",
+        "Open the interactive AgentMesh Inbox UI in the side pane or global sidebar, optionally scoped to messages from and to a specific project.",
       inputSchema: {
         project: z
           .string()

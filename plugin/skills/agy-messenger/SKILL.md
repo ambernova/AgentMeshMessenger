@@ -23,7 +23,7 @@ All tools are served by the local `agy-messenger_bus` MCP server backed by a sha
 - **`bus_list_sessions`**: Discover active sessions across projects, their aliases, roles, topics, and last-seen times.
 - **`bus_register_session`**: Claim a `role` (e.g., `"lead"`, `"architect"`), subscribe to `topics`, or set `accept_incoming: false`.
 - **`bus_export_markdown`**: Export a thread or time window to append-only Markdown files.
-- **`bus_open_inbox`**: Open the interactive **Inter-Project Inbox** MCP App in the right side pane (also via `/inbox` or `/inbox approvals`).
+- **`bus_open_inbox`**: Open the interactive **AgentMesh Inbox** MCP App in the right side pane (also via `/inbox`, `/inbox approvals`, or `/inbox analytics`).
 
 ## Status Lifecycle
 
