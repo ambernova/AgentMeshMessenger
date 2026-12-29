@@ -1,8 +1,28 @@
 {
   "name": "agent-mesh-messenger",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "license": "MIT",
+  "author": "AmberNova",
   "description": "AgentMeshMessenger — Local-first cross-agent message bus (Antigravity, Claude Code, Codex, MCP) with lifecycle hooks, governance gates, Unified Inbox, and Analytics",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist/cli.mjs",
+    "dist/mcp-server.mjs",
+    "dist/hook-session-start.mjs",
+    "dist/hook-pre-invocation.mjs",
+    "dist/hook-claude.mjs",
+    "dist/hook-codex.mjs",
+    "dist/router.mjs",
+    "dist/inbox.html",
+    "dist/plugins/antigravity/**",
+    "dist/plugins/claude-code/**",
+    "dist/plugins/codex/**",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/ambernova/AgentMeshMessenger.git"
@@ -35,7 +55,8 @@
     "test": "pnpm run build && node --test --test-concurrency=1 dist/tests/*.test.mjs",
     "install:plugin": "pnpm run build && node dist/cli.mjs install",
     "install:all": "pnpm run build && node dist/cli.mjs install --client all",
-    "install:sidecar": "pnpm run build && node dist/cli.mjs install-sidecar"
+    "install:sidecar": "pnpm run build && node dist/cli.mjs install-sidecar",
+    "prepublishOnly": "pnpm run typecheck && pnpm test"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0",

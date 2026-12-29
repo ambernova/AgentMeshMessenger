@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BusError, MessageBus } from "../core/bus.js";
 import { DEFAULT_CONFIG } from "../core/config.js";
 import { ensureMessengerDirs, expandTilde, getMessengerPaths } from "../core/paths.js";
@@ -241,8 +242,12 @@ function installSinglePlugin(
   };
 }
 
+function getCliScriptDir(): string {
+  return dirname(fileURLToPath(import.meta.url));
+}
+
 function runInstall(flags: Record<string, string | boolean>, asJson: boolean): void {
-  const scriptDir = dirname(resolve(process.argv[1] ?? "."));
+  const scriptDir = getCliScriptDir();
   const clientFlag = (getStringFlag(flags, "client") ?? "antigravity").trim().toLowerCase();
   const targetFlag = getStringFlag(flags, "target");
   const useSymlink = Boolean(flags.symlink) && !Boolean(flags.copy);
@@ -297,7 +302,7 @@ function runInstallSidecar(
   dataDir: string | undefined,
   asJson: boolean,
 ): void {
-  const scriptDir = dirname(resolve(process.argv[1] ?? "."));
+  const scriptDir = getCliScriptDir();
   const routerCandidates = [
     join(scriptDir, "router.mjs"),
     resolve(scriptDir, "..", "dist", "router.mjs"),
@@ -494,7 +499,7 @@ function runSetupClient(
     "agent-mesh-messenger",
     "bin",
   );
-  const scriptDir = dirname(resolve(process.argv[1] ?? "."));
+  const scriptDir = getCliScriptDir();
   const mcpServerPath =
     target === "claude-desktop" && existsSync(join(claudePluginBinDir, "mcp-server.mjs"))
       ? join(claudePluginBinDir, "mcp-server.mjs")
