@@ -19,6 +19,7 @@
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" />
   </a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-ambernova-agentmeshmessenger-260ea842"><img src="https://mcp-index.tensorblock.co/v1/servers/github-ambernova-agentmeshmessenger-260ea842/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
 ---
