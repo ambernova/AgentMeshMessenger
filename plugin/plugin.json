@@ -2,7 +2,7 @@
   "name": "agy-messenger",
   "displayName": "AgentMeshMessenger",
   "description": "Local-first cross-agent message bus (Antigravity, Claude Code, Codex, MCP) for coordinating sessions across repositories with lifecycle hooks, governance gates, and workflow analytics.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "logo": "logo.svg",
   "suggestedPrompts": [
     "Check my AgentMeshMessenger inbox and summarize any pending threads",

@@ -155,6 +155,29 @@ interface ThreadDetailPayload {
   messages: MessageWithDelivery[];
 }
 
+interface SearchResultItemPayload {
+  message_id: string;
+  thread_id: string;
+  topic: string;
+  from_project: string;
+  to_project: string;
+  status: string;
+  delivery_state: string;
+  hold_reason: string | null;
+  hop_count: number;
+  created_at: string;
+  archived_at: string | null;
+  snippet: string;
+  rank: number | null;
+}
+
+interface SearchMessagesPayload {
+  query: string;
+  engine: "fts5" | "like";
+  count: number;
+  results: SearchResultItemPayload[];
+}
+
 type ActiveTab = "inbox" | "approvals" | "sessions" | "analytics" | "audit";
 type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER" | "ARCHIVED";
 type DatePreset = "TODAY" | "THIS_WEEK" | "THIS_MONTH" | "CUSTOM" | "ALL";
@@ -166,6 +189,9 @@ const state = {
   datePreset: "TODAY" as DatePreset,
   customDateFrom: "",
   customDateTo: "",
+  searchQuery: "",
+  searchLoading: false,
+  searchResponse: null as SearchMessagesPayload | null,
   selectedThreadId: null as string | null,
   snapshot: null as SnapshotPayload | null,
   threadDetail: null as ThreadDetailPayload | null,
@@ -187,6 +213,8 @@ const state = {
 
 let toastTimer: number | null = null;
 let pollTimer: number | null = null;
+let searchDebounceTimer: number | null = null;
+let searchSeq = 0;
 
 const standaloneToken =
   document
@@ -726,6 +754,68 @@ function getProjectOptions(): string[] {
   return Array.from(set).sort();
 }
 
+function renderSearchSnippet(raw: string): string {
+  return esc(raw).replace(/«([^»]+)»/g, '<mark class="search-hl">$1</mark>');
+}
+
+async function runInboxSearch(immediate = false): Promise<void> {
+  const q = state.searchQuery.trim();
+  if (!q) {
+    state.searchLoading = false;
+    state.searchResponse = null;
+    render();
+    return;
+  }
+  const execute = async () => {
+    const seq = ++searchSeq;
+    state.searchLoading = true;
+    render();
+    try {
+      const args: Record<string, unknown> = {
+        query: q,
+        include_archived: true,
+        limit: 30,
+      };
+      if (state.projectFilter !== "ALL") {
+        args.project = state.projectFilter;
+      }
+      if (
+        state.statusFilter !== "ALL" &&
+        state.statusFilter !== "UNREAD" &&
+        state.statusFilter !== "ARCHIVED"
+      ) {
+        args.status = state.statusFilter;
+      }
+      const res = await callAppTool<SearchMessagesPayload>(
+        "app_search_messages",
+        args,
+      );
+      if (seq !== searchSeq) return;
+      state.searchResponse = res;
+    } catch (err) {
+      if (seq !== searchSeq) return;
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      if (seq === searchSeq) {
+        state.searchLoading = false;
+        render();
+      }
+    }
+  };
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  if (immediate) {
+    void execute();
+  } else {
+    searchDebounceTimer = window.setTimeout(() => {
+      searchDebounceTimer = null;
+      void execute();
+    }, 220);
+  }
+}
+
 function renderInboxTab(): string {
   const threads = getFilteredThreads();
   const projects = getProjectOptions();
@@ -746,8 +836,40 @@ function renderInboxTab(): string {
     { id: "ALL", label: "All Time" },
   ];
 
-  const threadCards =
-    threads.length === 0
+  const isSearching = state.searchQuery.trim().length > 0;
+  const searchResults = state.searchResponse?.results ?? [];
+
+  const threadCards = isSearching
+    ? state.searchLoading && !state.searchResponse
+      ? `<div class="empty">Searching messages...</div>`
+      : searchResults.length === 0
+        ? `<div class="empty">
+             <div>No messages matching "${esc(state.searchQuery.trim())}".</div>
+             <button class="btn btn-sm" style="margin-top:8px" id="btn-clear-search-empty">Clear Search</button>
+           </div>`
+        : searchResults
+            .map((r) => {
+              const selected = r.thread_id === state.selectedThreadId ? "selected" : "";
+              return `
+                <div class="thread-card ${selected}" data-select-thread="${esc(r.thread_id)}">
+                  <div class="thread-card-head">
+                    <span class="thread-topic">${esc(r.topic)}</span>
+                    <span class="badge status-${esc(r.status)}">${esc(r.status)}</span>
+                  </div>
+                  <div class="thread-meta">
+                    <span class="mono">${esc(r.message_id)}</span>
+                    <span>&middot;</span>
+                    <span>${esc(r.from_project)} &rarr; ${esc(r.to_project)}</span>
+                    ${r.delivery_state === "held_owner" ? `<span class="badge state-held_owner">HELD</span>` : ""}
+                    ${r.archived_at ? `<span class="badge">ARCHIVED</span>` : ""}
+                    <span style="margin-left:auto">${esc(relTime(r.created_at))}</span>
+                  </div>
+                  <div class="thread-preview">${renderSearchSnippet(r.snippet)}</div>
+                </div>
+              `;
+            })
+            .join("")
+    : threads.length === 0
       ? `<div class="empty">
            <div>No matching threads${state.datePreset !== "ALL" ? " in this date range" : ""}.</div>
            ${
@@ -905,6 +1027,28 @@ function renderInboxTab(): string {
     <div class="split">
       <div class="pane-left">
         <div class="filters">
+          <div class="search-bar">
+            <input
+              type="search"
+              id="inbox-search-input"
+              placeholder="Search messages (FTS5)..."
+              value="${esc(state.searchQuery)}"
+              aria-label="Search messages"
+            />
+            ${
+              isSearching
+                ? `<button class="btn btn-sm" id="btn-clear-search" title="Clear search">&times;</button>`
+                : ""
+            }
+          </div>
+          ${
+            isSearching
+              ? `<div class="search-meta">
+                   <span>${state.searchLoading ? "Searching..." : `${searchResults.length} match${searchResults.length === 1 ? "" : "es"}`}</span>
+                   ${state.searchResponse ? `<span class="mono">${esc(state.searchResponse.engine)}</span>` : ""}
+                 </div>`
+              : ""
+          }
           <div class="filter-row">
             <select id="project-filter" aria-label="Filter by project">
               <option value="ALL" ${state.projectFilter === "ALL" ? "selected" : ""}>All Projects</option>
@@ -1391,10 +1535,15 @@ function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
 
-  // Preserve scroll positions across periodic refreshes
+  // Preserve scroll positions and search input focus across periodic refreshes
   const savedThreadScroll = root.querySelector<HTMLElement>(".thread-list")?.scrollTop ?? 0;
   const savedMessagesScroll = root.querySelector<HTMLElement>(".messages-scroll")?.scrollTop ?? 0;
   const savedSectionScroll = root.querySelector<HTMLElement>(".section-scroll")?.scrollTop ?? 0;
+  const activeEl = document.activeElement;
+  const searchWasFocused =
+    activeEl instanceof HTMLInputElement && activeEl.id === "inbox-search-input";
+  const searchSelStart = searchWasFocused ? activeEl.selectionStart : null;
+  const searchSelEnd = searchWasFocused ? activeEl.selectionEnd : null;
 
   const heldCount = state.snapshot?.held_messages.length ?? 0;
   const unreadCount = (state.snapshot?.threads ?? [])
@@ -1479,6 +1628,20 @@ function render(): void {
   if (nextMessagesScroll) nextMessagesScroll.scrollTop = savedMessagesScroll;
   const nextSectionScroll = root.querySelector<HTMLElement>(".section-scroll");
   if (nextSectionScroll) nextSectionScroll.scrollTop = savedSectionScroll;
+
+  if (searchWasFocused) {
+    const nextSearch = document.getElementById("inbox-search-input");
+    if (nextSearch instanceof HTMLInputElement) {
+      nextSearch.focus();
+      if (searchSelStart !== null && searchSelEnd !== null) {
+        try {
+          nextSearch.setSelectionRange(searchSelStart, searchSelEnd);
+        } catch {
+          // Ignore selection errors on unsupported input types
+        }
+      }
+    }
+  }
 
   bindEvents();
 }
@@ -1580,8 +1743,38 @@ function bindEvents(): void {
     });
   });
 
+  document.getElementById("inbox-search-input")?.addEventListener("input", (ev) => {
+    state.searchQuery = (ev.target as HTMLInputElement).value;
+    void runInboxSearch(false);
+  });
+
+  document.getElementById("inbox-search-input")?.addEventListener("keydown", (ev) => {
+    if ((ev as KeyboardEvent).key === "Enter") {
+      ev.preventDefault();
+      void runInboxSearch(true);
+    } else if ((ev as KeyboardEvent).key === "Escape") {
+      state.searchQuery = "";
+      state.searchResponse = null;
+      state.searchLoading = false;
+      render();
+    }
+  });
+
+  const clearSearch = () => {
+    state.searchQuery = "";
+    state.searchResponse = null;
+    state.searchLoading = false;
+    render();
+  };
+  document.getElementById("btn-clear-search")?.addEventListener("click", clearSearch);
+  document.getElementById("btn-clear-search-empty")?.addEventListener("click", clearSearch);
+
   document.getElementById("project-filter")?.addEventListener("change", (ev) => {
     state.projectFilter = (ev.target as HTMLSelectElement).value;
+    if (state.searchQuery.trim()) {
+      void runInboxSearch(true);
+      return;
+    }
     const filtered = getFilteredThreads();
     if (
       filtered.length > 0 &&

@@ -68,7 +68,7 @@ describe("Cross-Agent MCP Support (Claude Code / Codex <-> Antigravity)", () => 
     await client.connect(transport);
 
     try {
-      // 1. Strictly 9 agent bus_* tools — ZERO app_* owner tools and ZERO ui:// resources
+      // 1. Strictly 10 agent bus_* tools — ZERO app_* owner tools and ZERO ui:// resources
       const { tools } = await client.listTools();
       const names = tools.map((t) => t.name).sort();
       assert.deepEqual(names, [
@@ -80,6 +80,7 @@ describe("Cross-Agent MCP Support (Claude Code / Codex <-> Antigravity)", () => 
         "bus_list_sessions",
         "bus_read_thread",
         "bus_register_session",
+        "bus_search",
         "bus_send",
       ]);
       assert.equal(tools.filter((t) => t.name.startsWith("app_")).length, 0);

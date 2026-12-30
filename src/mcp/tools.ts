@@ -287,7 +287,7 @@ export function createMessengerMcpServer(
 
   server.tool(
     "bus_read_thread",
-    "Retrieve the ordered message history for a thread_id or message ID (e.g., MSG-0001). Held messages are redacted for non-sender agents until owner approval.",
+    "Retrieve the ordered message history for a thread_id or message ID (e.g., MSG-0001). Held messages are redacted for non-sender agents until owner approval. Pass compact: true for a token-saving digest (compacts earlier messages into concise previews while keeping the latest message in full).",
     {
       thread_or_msg_id: z
         .string()
@@ -298,6 +298,11 @@ export function createMessengerMcpServer(
         .min(1)
         .optional()
         .describe("Optional caller conversation_id."),
+      compact: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("When true, returns participants, status timeline, concise previews of earlier hops, and the full latest message to save context tokens."),
     },
     async (args) => {
       try {
@@ -305,6 +310,77 @@ export function createMessengerMcpServer(
         const result = withBus((bus) =>
           bus.readThread({
             thread_or_msg_id: args.thread_or_msg_id,
+            caller_conversation_id: callerId,
+            is_owner: false,
+            compact: args.compact,
+          }),
+        );
+        return formatSuccess(result);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.tool(
+    "bus_search",
+    "Full-text search (SQLite FTS5) across active and archived inter-project messages by keyword, phrase, or prefix. Held messages awaiting owner approval are excluded for non-sender agents.",
+    {
+      query: z
+        .string()
+        .min(1)
+        .max(300)
+        .describe("Search query (keywords, \"quoted phrase\", or prefix*)."),
+      conversation_id: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional caller conversation_id."),
+      project: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional project alias filter (matches either sender or recipient)."),
+      status: z
+        .enum(MESSAGE_STATUSES)
+        .optional()
+        .describe("Optional message status filter."),
+      since: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional ISO 8601 UTC lower bound on created_at."),
+      until: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional ISO 8601 UTC upper bound on created_at."),
+      include_archived: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Include archived threads in search results (default true)."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .optional()
+        .default(20)
+        .describe("Maximum results to return (default 20, max 100)."),
+    },
+    async (args) => {
+      try {
+        const callerId = resolveOptionalConversationId(args.conversation_id);
+        const result = withBus((bus) =>
+          bus.searchMessages({
+            query: args.query,
+            project: args.project,
+            status: args.status,
+            since: args.since,
+            until: args.until,
+            include_archived: args.include_archived,
+            limit: args.limit,
             caller_conversation_id: callerId,
             is_owner: false,
           }),
@@ -986,6 +1062,38 @@ export function createMessengerMcpServer(
         const { format, ...query } = args;
         const exported = withBus((bus) => bus.exportAnalytics(query, format));
         return formatSuccess(exported);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_search_messages",
+    {
+      title: "Search Messages (Owner FTS5)",
+      description:
+        "App-only: Full-text FTS5 search across all active, archived, and held messages for the Unified Inbox UI.",
+      inputSchema: {
+        query: z.string().min(1).max(300),
+        project: z.string().min(1).optional(),
+        status: z.enum(MESSAGE_STATUSES).optional(),
+        since: z.string().min(1).optional(),
+        until: z.string().min(1).optional(),
+        include_archived: z.boolean().optional().default(true),
+        limit: z.number().int().min(1).max(100).optional().default(30),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const result = withBus((bus) =>
+          bus.searchMessages({
+            ...args,
+            is_owner: true,
+          }),
+        );
+        return formatSuccess(result);
       } catch (err) {
         return formatError(err);
       }

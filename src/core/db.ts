@@ -176,7 +176,64 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT 'antigravity';
     `,
   },
+  {
+    version: 6,
+    name: "messages_fts5_search",
+    sql: `
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        topic,
+        body,
+        from_project,
+        to_project,
+        content='messages',
+        content_rowid='seq',
+        tokenize='unicode61'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_fts_insert
+        AFTER INSERT ON messages
+      BEGIN
+        INSERT INTO messages_fts(rowid, topic, body, from_project, to_project)
+        VALUES (new.seq, new.topic, new.body, new.from_project, new.to_project);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_fts_delete
+        AFTER DELETE ON messages
+      BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, topic, body, from_project, to_project)
+        VALUES ('delete', old.seq, old.topic, old.body, old.from_project, old.to_project);
+      END;
+
+      INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+    `,
+  },
 ];
+
+export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+
+export function hasMessagesFts(db: DatabaseSync): boolean {
+  try {
+    const row = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+      )
+      .get() as { name: string } | undefined;
+    return Boolean(row?.name);
+  } catch {
+    return false;
+  }
+}
+
+export function getSchemaVersion(db: DatabaseSync): number {
+  try {
+    const row = db
+      .prepare("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations")
+      .get() as { v: number } | undefined;
+    return row?.v ?? 0;
+  } catch {
+    return 0;
+  }
+}
 
 export function openBusDatabase(
   dbPath: string,

@@ -102,6 +102,15 @@ const APP_TOOL_SCHEMAS = {
     include_archived: z.boolean().optional().default(true),
     tz_offset_minutes: z.number().int().min(-840).max(840).optional(),
   }),
+  app_search_messages: z.object({
+    query: z.string().min(1).max(300),
+    project: z.string().min(1).optional(),
+    status: z.enum(MESSAGE_STATUSES).optional(),
+    since: z.string().min(1).optional(),
+    until: z.string().min(1).optional(),
+    include_archived: z.boolean().optional().default(true),
+    limit: z.number().int().min(1).max(100).optional().default(30),
+  }),
 } as const;
 
 export type AppToolName = keyof typeof APP_TOOL_SCHEMAS;
@@ -306,6 +315,11 @@ export async function executeAppTool(
       const args = APP_TOOL_SCHEMAS.app_export_analytics.parse(parsedObj);
       const { format, ...query } = args;
       return withBus((bus) => bus.exportAnalytics(query, format));
+    }
+
+    case "app_search_messages": {
+      const args = APP_TOOL_SCHEMAS.app_search_messages.parse(parsedObj);
+      return withBus((bus) => bus.searchMessages({ ...args, is_owner: true }));
     }
   }
 }

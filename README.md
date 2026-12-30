@@ -153,11 +153,13 @@ node dist/cli.mjs install-sidecar
 Both `agent-mesh-messenger` and `agy-messenger` invoke the same CLI:
 
 ```bash
+agent-mesh-messenger doctor                      # Verify Node/FTS5, WAL integrity, policy.json & plugins
 agent-mesh-messenger status                      # Bus status, sessions, unread & held counts
 agent-mesh-messenger projects                    # All configured & active projects
 agent-mesh-messenger sessions                    # Registered sessions (AGY / Claude / Codex)
 agent-mesh-messenger inbox [--since ISO] [--all] # Full owner inbox (includes held_owner)
-agent-mesh-messenger read MSG-0001               # Unredacted full thread view
+agent-mesh-messenger search <query> [--project]  # Full-text SQLite FTS5 search across active & archived threads
+agent-mesh-messenger read MSG-0001 [--compact]   # Unredacted thread view (--compact summarizes earlier hops)
 agent-mesh-messenger approve MSG-0001            # Release held gate & reset hop_count to 0
 agent-mesh-messenger archive THR-xxxxxxxx        # Archive completed thread
 agent-mesh-messenger maintain [--dry-run]        # Run Archive -> Purge retention & WAL reclaim
@@ -165,6 +167,8 @@ agent-mesh-messenger stats [--today|--week|--month|--all] [--export csv|json]
 agent-mesh-messenger ui [--port 4789]            # Launch loopback web UI (Inbox + Analytics)
 agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp>
 ```
+
+> **Security & Threat Model:** See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for trust boundaries, anti-spoofing, `--agent-only` lockdown, fail-closed `policy.json`, held-message search exclusion, and loopback CSRF defenses.
 
 ---
 
@@ -183,9 +187,11 @@ agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp>
 ├── plugins/
 │   ├── claude-code/           # Native Claude Code plugin template (.claude-plugin, .mcp.json, hooks, skill)
 │   └── codex/                 # Native Codex CLI plugin template (plugin.json, mcp.json, hooks.toml, skill)
-├── docs/screenshots/          # Synthetic demo screenshots (Inbox, Analytics, Sessions)
+├── docs/
+│   ├── THREAT_MODEL.md        # Trust boundaries, threat matrix & security mitigations
+│   └── screenshots/           # Synthetic demo screenshots (Inbox, Analytics, Sessions)
 ├── scripts/build.mjs          # esbuild bundler + tri-platform plugin & marketplace assembler
-└── tests/                     # 35 automated tests across 11 suites
+└── tests/                     # 38 automated tests across 12 suites
 ```
 
 ## License

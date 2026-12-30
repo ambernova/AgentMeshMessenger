@@ -62,11 +62,13 @@ describe("MCP Server Stdio Integration & Concurrent SQLite WAL Stress", () => {
         "bus_open_inbox",
         "bus_read_thread",
         "bus_register_session",
+        "bus_search",
         "bus_send",
       ]);
-      // Critical security invariant: NO owner approval/dismiss/compose/cancel tools visible to models
+      // Critical security invariant: NO owner approval/dismiss/compose/cancel/search tools visible to models
       assert.ok(!modelVisibleTools.includes("bus_approve_owner_gate"));
       assert.ok(!modelVisibleTools.includes("app_approve_owner_gate"));
+      assert.ok(!modelVisibleTools.includes("app_search_messages"));
       assert.ok(!modelVisibleTools.includes("app_dismiss_held"));
       assert.ok(!modelVisibleTools.includes("app_compose_message"));
       assert.ok(!modelVisibleTools.includes("app_cancel_delayed_message"));

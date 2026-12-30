@@ -9,7 +9,7 @@ import {
   resolveEffectiveDeliveryMode,
   resolveProjectAlias,
 } from "./config.js";
-import { openBusDatabase, withImmediateTransaction } from "./db.js";
+import { hasMessagesFts, openBusDatabase, withImmediateTransaction } from "./db.js";
 import { writeAppendOnlyMarkdown } from "./mirror.js";
 import { ensureMessengerDirs, getMessengerPaths, type MessengerPaths } from "./paths.js";
 import { evaluatePolicy, loadPolicy } from "./policy.js";
@@ -34,9 +34,13 @@ import type {
   RoutePolicyAction,
   RoutePolicyRule,
   RouteRule,
+  SearchMessagesQuery,
+  SearchMessagesResult,
+  SearchResultItem,
   SessionRecord,
   StorageStats,
   ThreadRecord,
+  ThreadTimelineEntry,
 } from "./types.js";
 
 export class BusError extends Error {
@@ -134,13 +138,23 @@ export interface ReadThreadOptions {
   caller_conversation_id?: string;
   /** Only true for human owner CLI / app-only UI */
   is_owner?: boolean;
+  /** When true, compacts earlier messages into concise previews while keeping the latest message full */
+  compact?: boolean;
 }
 
 export interface ReadThreadResult {
   thread: ThreadRecord;
+  compact?: boolean;
+  participants?: string[];
+  total_messages?: number;
+  approx_saved_bytes?: number;
+  status_timeline?: ThreadTimelineEntry[];
   messages: Array<
     MessageWithDelivery & {
       redacted_held?: boolean;
+      compacted?: boolean;
+      full_body_bytes?: number;
+      omitted_bytes?: number;
     }
   >;
 }
@@ -995,7 +1009,7 @@ export class MessageBus {
       .prepare(`${JOINED_SELECT} WHERE m.thread_id = ? ORDER BY m.seq ASC`)
       .all(threadId) as unknown as JoinedMessageRow[];
 
-    const messages = rows.map((r) => {
+    const messages: Array<MessageWithDelivery & { redacted_held?: boolean }> = rows.map((r) => {
       const item = mapJoinedRow(r);
       const isSender =
         options.caller_conversation_id !== undefined &&
@@ -1013,7 +1027,267 @@ export class MessageBus {
       return item;
     });
 
-    return { thread, messages };
+    if (!options.compact) {
+      return { thread, messages };
+    }
+
+    const participantSet = new Set<string>();
+    const timeline: ThreadTimelineEntry[] = [];
+    let savedBytes = 0;
+
+    const compactedMessages = messages.map((item, idx) => {
+      participantSet.add(item.message.from_project);
+      participantSet.add(item.message.to_project);
+      timeline.push({
+        id: item.message.id,
+        from_project: item.message.from_project,
+        to_project: item.message.to_project,
+        status: item.message.status,
+        hop_count: item.message.hop_count,
+        created_at: item.message.created_at,
+        ...(item.redacted_held ? { redacted_held: true } : {}),
+      });
+
+      const isLatest = idx === messages.length - 1;
+      if (isLatest || item.redacted_held) {
+        return item;
+      }
+
+      const fullBytes = Buffer.byteLength(item.message.body, "utf8");
+      const preview = buildCompactPreview(item.message.body, 280);
+      const previewBytes = Buffer.byteLength(preview, "utf8");
+      const omitted = Math.max(0, fullBytes - previewBytes);
+      if (omitted === 0) {
+        return item;
+      }
+      savedBytes += omitted;
+      return {
+        ...item,
+        message: {
+          ...item.message,
+          body: preview,
+        },
+        compacted: true,
+        full_body_bytes: fullBytes,
+        omitted_bytes: omitted,
+      };
+    });
+
+    return {
+      thread,
+      compact: true,
+      participants: [...participantSet].sort(),
+      total_messages: messages.length,
+      approx_saved_bytes: savedBytes,
+      status_timeline: timeline,
+      messages: compactedMessages,
+    };
+  }
+
+  searchMessages(options: SearchMessagesQuery): SearchMessagesResult {
+    const rawQuery = options.query.trim();
+    if (!rawQuery) {
+      throw new BusError("INVALID_INPUT", "Search query must not be empty.");
+    }
+    const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
+    const includeArchived = options.include_archived !== false;
+
+    const whereClauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    // Security invariant: never let non-sender agents search or oracle-probe held bodies
+    if (!options.is_owner) {
+      if (options.caller_conversation_id) {
+        whereClauses.push(
+          "(d.state != 'held_owner' OR m.from_conversation_id = ?)",
+        );
+        params.push(options.caller_conversation_id);
+      } else {
+        whereClauses.push("d.state != 'held_owner'");
+      }
+    }
+
+    if (options.project) {
+      whereClauses.push("(m.from_project = ? OR m.to_project = ?)");
+      params.push(options.project, options.project);
+    }
+    if (options.from_project) {
+      whereClauses.push("m.from_project = ?");
+      params.push(options.from_project);
+    }
+    if (options.to_project) {
+      whereClauses.push("m.to_project = ?");
+      params.push(options.to_project);
+    }
+    if (options.status) {
+      whereClauses.push("m.status = ?");
+      params.push(options.status);
+    }
+    if (options.since) {
+      whereClauses.push("m.created_at >= ?");
+      params.push(options.since);
+    }
+    if (options.until) {
+      whereClauses.push("m.created_at <= ?");
+      params.push(options.until);
+    }
+    if (!includeArchived) {
+      whereClauses.push("t.archived_at IS NULL");
+    }
+
+    const extraWhere =
+      whereClauses.length > 0 ? `AND ${whereClauses.join(" AND ")}` : "";
+
+    type SearchRow = {
+      id: string;
+      thread_id: string;
+      topic: string;
+      body: string;
+      from_project: string;
+      to_project: string;
+      status: MessageStatus;
+      d_state: DeliveryState;
+      d_hold_reason: string | null;
+      hop_count: number;
+      created_at: string;
+      archived_at: string | null;
+      snippet_body: string | null;
+      snippet_topic: string | null;
+      rank: number | null;
+    };
+
+    const runFts = (ftsQuery: string): SearchRow[] => {
+      const sql = `
+        SELECT
+          m.id, m.thread_id, m.topic, m.body,
+          m.from_project, m.to_project, m.status,
+          d.state AS d_state, d.hold_reason AS d_hold_reason,
+          m.hop_count, m.created_at, t.archived_at,
+          snippet(messages_fts, 1, '«', '»', '…', 20) AS snippet_body,
+          snippet(messages_fts, 0, '«', '»', '…', 12) AS snippet_topic,
+          bm25(messages_fts, 4.0, 1.0, 2.0, 2.0) AS rank
+        FROM messages_fts
+        JOIN messages m ON m.seq = messages_fts.rowid
+        JOIN deliveries d ON d.message_id = m.id
+        JOIN threads t ON t.thread_id = m.thread_id
+        WHERE messages_fts MATCH ?
+        ${extraWhere}
+        ORDER BY rank ASC, m.seq DESC
+        LIMIT ?
+      `;
+      return this.db
+        .prepare(sql)
+        .all(ftsQuery, ...params, limit) as unknown as SearchRow[];
+    };
+
+    if (hasMessagesFts(this.db)) {
+      let rows: SearchRow[] | null = null;
+      try {
+        rows = runFts(rawQuery);
+      } catch {
+        // Retry with safely quoted tokens if raw punctuation (e.g., MSG-0001, a/b, foo:bar) tripped FTS5 syntax
+        const safeQuery = buildSafeFts5Query(rawQuery);
+        if (safeQuery) {
+          try {
+            rows = runFts(safeQuery);
+          } catch {
+            rows = null;
+          }
+        }
+      }
+
+      if (rows !== null) {
+        const results: SearchResultItem[] = rows.map((r) => {
+          const bestSnippet =
+            r.snippet_body && r.snippet_body.includes("«")
+              ? r.snippet_body
+              : r.snippet_topic && r.snippet_topic.includes("«")
+                ? r.snippet_topic
+                : r.snippet_body || buildCompactPreview(r.body, 180);
+          return {
+            message_id: r.id,
+            thread_id: r.thread_id,
+            topic: r.topic,
+            from_project: r.from_project,
+            to_project: r.to_project,
+            status: r.status,
+            delivery_state: r.d_state,
+            hold_reason: r.d_hold_reason,
+            hop_count: r.hop_count,
+            created_at: r.created_at,
+            archived_at: r.archived_at,
+            snippet: bestSnippet.replace(/\s+/g, " ").trim(),
+            rank: typeof r.rank === "number" ? Number(r.rank.toFixed(4)) : null,
+          };
+        });
+        return {
+          query: rawQuery,
+          engine: "fts5",
+          count: results.length,
+          results,
+        };
+      }
+    }
+
+    // Graceful LIKE fallback (also handles pure-symbol queries FTS5 tokenizers skip)
+    const likePattern = `%${rawQuery.replace(/[%_\\]/g, "\\$&")}%`;
+    const likeSql = `
+      SELECT
+        m.id, m.thread_id, m.topic, m.body,
+        m.from_project, m.to_project, m.status,
+        d.state AS d_state, d.hold_reason AS d_hold_reason,
+        m.hop_count, m.created_at, t.archived_at,
+        NULL AS snippet_body,
+        NULL AS snippet_topic,
+        NULL AS rank
+      FROM messages m
+      JOIN deliveries d ON d.message_id = m.id
+      JOIN threads t ON t.thread_id = m.thread_id
+      WHERE (
+        m.topic LIKE ? ESCAPE '\\'
+        OR m.body LIKE ? ESCAPE '\\'
+        OR m.from_project LIKE ? ESCAPE '\\'
+        OR m.to_project LIKE ? ESCAPE '\\'
+        OR m.id LIKE ? ESCAPE '\\'
+      )
+      ${extraWhere}
+      ORDER BY m.seq DESC
+      LIMIT ?
+    `;
+    const likeRows = this.db
+      .prepare(likeSql)
+      .all(
+        likePattern,
+        likePattern,
+        likePattern,
+        likePattern,
+        likePattern,
+        ...params,
+        limit,
+      ) as unknown as SearchRow[];
+
+    const results: SearchResultItem[] = likeRows.map((r) => ({
+      message_id: r.id,
+      thread_id: r.thread_id,
+      topic: r.topic,
+      from_project: r.from_project,
+      to_project: r.to_project,
+      status: r.status,
+      delivery_state: r.d_state,
+      hold_reason: r.d_hold_reason,
+      hop_count: r.hop_count,
+      created_at: r.created_at,
+      archived_at: r.archived_at,
+      snippet: buildLikeExcerpt(r.body, rawQuery, 180),
+      rank: null,
+    }));
+
+    return {
+      query: rawQuery,
+      engine: "like",
+      count: results.length,
+      results,
+    };
   }
 
   ackMessages(input: AckInput): AckResult {
@@ -2653,4 +2927,53 @@ export class MessageBus {
       content,
     };
   }
+}
+
+function buildCompactPreview(body: string, maxChars = 280): string {
+  const normalized = body.trim();
+  if (normalized.length <= maxChars) {
+    return normalized;
+  }
+  const lines = normalized.split(/\r?\n/);
+  const headings = lines
+    .filter((l) => /^#{1,4}\s+\S/.test(l.trim()))
+    .slice(0, 3)
+    .map((l) => l.trim().replace(/^#+\s+/, ""));
+  const collapsed = normalized.replace(/\s+/g, " ");
+  const prefix = headings.length > 0 ? `[Sections: ${headings.join(" | ")}] ` : "";
+  const budget = Math.max(80, maxChars - prefix.length);
+  const excerpt =
+    collapsed.length > budget
+      ? `${collapsed.slice(0, budget - 1).trimEnd()}…`
+      : collapsed;
+  return `${prefix}${excerpt}`;
+}
+
+function buildSafeFts5Query(raw: string): string | null {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, "").trim())
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) {
+    return null;
+  }
+  return tokens.map((t) => `"${t}"`).join(" ");
+}
+
+function buildLikeExcerpt(body: string, term: string, maxChars = 180): string {
+  const collapsed = body.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxChars) {
+    return collapsed;
+  }
+  const idx = collapsed.toLowerCase().indexOf(term.toLowerCase());
+  if (idx === -1) {
+    return `${collapsed.slice(0, maxChars - 1).trimEnd()}…`;
+  }
+  const half = Math.floor(maxChars / 2);
+  const start = Math.max(0, idx - half);
+  const end = Math.min(collapsed.length, start + maxChars);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < collapsed.length ? "…" : "";
+  return `${prefix}${collapsed.slice(start, end).trim()}${suffix}`;
 }

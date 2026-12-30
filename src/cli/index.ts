@@ -17,6 +17,7 @@ import { DEFAULT_CONFIG } from "../core/config.js";
 import { ensureMessengerDirs, expandTilde, getMessengerPaths } from "../core/paths.js";
 import { LiveAntigravityClient } from "../router/client.js";
 import { PushRouterEngine } from "../router/engine.js";
+import { formatDoctorReport, runDoctorReport } from "./doctor.js";
 import { formatTerminalAnalytics } from "./stats.js";
 import { startStandaloneUiServer } from "./ui-server.js";
 
@@ -72,12 +73,15 @@ Usage:
 
 Commands:
   init [--force]                      Initialize config, policy & SQLite WAL bus
+  doctor                              Run health, SQLite FTS5 parity, policy & plugin diagnostics
   status                              Show bus status, session count, unread & held counts
   projects [--group <name>]           List all configured & active projects (including empty ones)
   sessions [--project <alias>]        List registered sessions (Antigravity, Claude Code, Codex, MCP)
   inbox [--project <alias>] [--since <ISO>] [--until <ISO>] [--all]
                                       Inspect inbox messages (owner view includes held_owner)
-  read <MSG-ID | THR-ID>              Read full thread history (owner view, unredacted)
+  search <query> [--project <alias>] [--limit <N>] [--no-archived]
+                                      Full-text search (SQLite FTS5) across active & archived messages
+  read <MSG-ID | THR-ID> [--compact]  Read thread history (owner view; --compact summarizes earlier hops)
   approve <MSG-ID> [--by <name>]      Approve a held_owner message & reset thread hop_count
   archive <THR-ID>                    Archive a completed thread out of active inbox
   unarchive <THR-ID>                  Restore an archived thread back to active inbox
@@ -675,6 +679,19 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === "doctor") {
+      const report = runDoctorReport(dataDir);
+      if (asJson) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatDoctorReport(report));
+      }
+      if (!report.ok) {
+        process.exit(1);
+      }
+      return;
+    }
+
     if (command === "install") {
       runInstall(flags, asJson);
       return;
@@ -820,24 +837,72 @@ async function main(): Promise<void> {
           break;
         }
 
+        case "search": {
+          const query = positionals.join(" ").trim();
+          if (!query) {
+            throw new BusError(
+              "INVALID_INPUT",
+              "Usage: agent-mesh-messenger search <query> [--project <alias>] [--limit <N>] [--no-archived]",
+            );
+          }
+          const project = getStringFlag(flags, "project");
+          const limitStr = getStringFlag(flags, "limit");
+          const limit = limitStr !== undefined ? Number(limitStr) : 20;
+          const result = bus.searchMessages({
+            query,
+            project,
+            include_archived: !Boolean(flags["no-archived"]),
+            limit: Number.isFinite(limit) ? limit : 20,
+            is_owner: true,
+          });
+          if (asJson) {
+            console.log(JSON.stringify(result, null, 2));
+          } else if (result.results.length === 0) {
+            console.log(`No messages matching "${result.query}".`);
+          } else {
+            console.log(
+              `Found ${result.count} match(es) via ${result.engine.toUpperCase()} for "${result.query}":`,
+            );
+            for (const r of result.results) {
+              const tags = [
+                r.status,
+                r.delivery_state === "held_owner" ? "HELD" : null,
+                r.archived_at ? "ARCHIVED" : null,
+              ]
+                .filter(Boolean)
+                .join("/");
+              console.log(
+                `  ${r.message_id}  ${r.thread_id}  ${r.from_project} -> ${r.to_project}  [${tags}]  "${r.topic}"`,
+              );
+              console.log(`    ${r.snippet}`);
+            }
+          }
+          break;
+        }
+
         case "read": {
           const target = positionals[0];
           if (!target) {
-            throw new BusError("INVALID_INPUT", "Usage: agy-messenger read <MSG-ID | THR-ID>");
+            throw new BusError("INVALID_INPUT", "Usage: agy-messenger read <MSG-ID | THR-ID> [--compact]");
           }
-          const result = bus.readThread({ thread_or_msg_id: target, is_owner: true });
+          const compact = Boolean(flags.compact);
+          const result = bus.readThread({
+            thread_or_msg_id: target,
+            is_owner: true,
+            compact,
+          });
           if (asJson) {
             console.log(JSON.stringify(result, null, 2));
           } else {
             console.log(
-              `Thread ${result.thread.thread_id} — "${result.thread.topic}" (hops: ${result.thread.hop_count}/${result.thread.max_hops})`,
+              `Thread ${result.thread.thread_id} — "${result.thread.topic}" (hops: ${result.thread.hop_count}/${result.thread.max_hops}${compact ? `, compact saved ~${result.approx_saved_bytes ?? 0}B` : ""})`,
             );
             for (const item of result.messages) {
               const m = item.message;
               const d = item.delivery;
               console.log("\n" + "-".repeat(72));
               console.log(
-                `${m.id} | ${m.from_project} -> ${m.to_project} | status=${m.status} | delivery=${d.state}${d.hold_reason ? ` (${d.hold_reason})` : ""} | hop=${m.hop_count} | ${m.created_at}`,
+                `${m.id} | ${m.from_project} -> ${m.to_project} | status=${m.status} | delivery=${d.state}${d.hold_reason ? ` (${d.hold_reason})` : ""} | hop=${m.hop_count}${item.compacted ? " | compacted" : ""} | ${m.created_at}`,
               );
               console.log("-".repeat(72));
               console.log(m.body);

@@ -406,3 +406,51 @@ export interface AnalyticsExportResult {
   bytes: number;
   content: string;
 }
+
+export interface SearchMessagesQuery {
+  query: string;
+  project?: string;
+  from_project?: string;
+  to_project?: string;
+  status?: MessageStatus;
+  since?: string;
+  until?: string;
+  include_archived?: boolean;
+  limit?: number;
+  caller_conversation_id?: string;
+  /** Only true for human owner CLI / app-only UI; agents never search held bodies */
+  is_owner?: boolean;
+}
+
+export interface SearchResultItem {
+  message_id: string;
+  thread_id: string;
+  topic: string;
+  from_project: string;
+  to_project: string;
+  status: MessageStatus;
+  delivery_state: DeliveryState;
+  hold_reason: string | null;
+  hop_count: number;
+  created_at: string;
+  archived_at: string | null;
+  snippet: string;
+  rank: number | null;
+}
+
+export interface SearchMessagesResult {
+  query: string;
+  engine: "fts5" | "like";
+  count: number;
+  results: SearchResultItem[];
+}
+
+export interface ThreadTimelineEntry {
+  id: string;
+  from_project: string;
+  to_project: string;
+  status: MessageStatus;
+  hop_count: number;
+  created_at: string;
+  redacted_held?: boolean;
+}
