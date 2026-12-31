@@ -337,7 +337,7 @@ function runInstallSidecar(
     command: "node",
     args: [routerDest],
     restart_policy: "always",
-    display_name: "Inter-Project Messenger Push Router",
+    display_name: "AgentMesh Push Router",
     description:
       "Watches ~/.config/agy-messenger/bus.sqlite and wakes idle target project sessions via agentapi send-message while enforcing NEEDS-OWNER and max_hops guardrails.",
     sandbox: {
@@ -361,7 +361,7 @@ function runInstallSidecar(
     console.log(`  Manifest: ${manifestPath}`);
     console.log(`  Data dir: ${paths.homeDir}`);
     console.log(
-      "  Note:     New sidecars start DISABLED; enable 'Inter-Project Messenger Push Router' in Antigravity Automations/Sidecars.",
+      "  Note:     New sidecars start DISABLED; enable 'AgentMesh Push Router' in Antigravity Automations/Sidecars.",
     );
   }
 }

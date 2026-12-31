@@ -8,7 +8,7 @@ description: >-
   troubleshooting message delivery and NEEDS-OWNER holds.
 ---
 
-# Antigravity Inter-Project Messenger (`agy-messenger`)
+# AgentMeshMessenger (`agy-messenger`)
 
 ## Tool Overview
 

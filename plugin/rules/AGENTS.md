@@ -1,4 +1,4 @@
-# Inter-Project Messenger (`agy-messenger`)
+# AgentMeshMessenger (`agy-messenger`)
 
 This workspace participates in the local Antigravity inter-project message bus (`agy-messenger_bus`).
 

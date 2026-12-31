@@ -128,7 +128,7 @@ node dist/cli.mjs install-sidecar
 
 ### Connecting Each Client
 
-- **Google Antigravity:** Auto-discovers `~/.gemini/config/plugins/agy-messenger/`. Enable **Inter-Project Messenger Push Router** in Automations/Sidecars for active wake-up. Use `/inbox`, `/inbox approvals`, or `/inbox analytics` inside any conversation.
+- **Google Antigravity:** Auto-discovers `~/.gemini/config/plugins/agy-messenger/`. Enable **AgentMesh Push Router** in Automations/Sidecars for active wake-up. Use `/inbox`, `/inbox approvals`, or `/inbox analytics` inside any conversation.
 - **Claude Code (CLI & Desktop Code tab):**
   ```bash
   claude plugin marketplace add ./dist/plugins/claude-marketplace

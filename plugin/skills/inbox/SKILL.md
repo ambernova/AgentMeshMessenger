@@ -1,7 +1,7 @@
 ---
 name: inbox
 description: >-
-  Open the Inter-Project Messenger Inbox in the right side pane filtered to
+  Open the AgentMesh Inbox in the right side pane filtered to
   messages from and to the current project. Supports optional arguments like
   "approvals", "sessions", "audit", or "all".
 ---
