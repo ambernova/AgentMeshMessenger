@@ -7,7 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import { MessageBus } from "../src/core/bus.js";
 import { executeAppTool } from "../src/mcp/app-dispatch.js";
 import type { AntigravityRuntimeClient } from "../src/router/client.js";
-import { PushRouterEngine } from "../src/router/engine.js";
+import { formatPushEnvelope, PushRouterEngine } from "../src/router/engine.js";
 import {
   extractNativeSessionId,
   isExternalSessionBusy,
@@ -421,6 +421,17 @@ describe("v0.4.0: Autonomous External Wake (Claude Code & Codex), Stop Idle Hook
       assert.equal(search.results[0]!.from_client_type, "codex");
       assert.equal(search.results[0]!.to_client_type, "claude-code");
       assert.equal(search.results[0]!.to_session_title, "Claude Code (Auth Engine)");
+
+      const envelope = formatPushEnvelope(
+        detail.messages[0]!,
+        "claude-d18d31c6-0e14-4474-bfbe-99c18a9c0046",
+        bus.getConfig(),
+      );
+      assert.equal(
+        envelope.title,
+        `AgentMesh [${sent.message.id}]: repo-codex (codex) -> repo-claude (claude) (endpoint-display-test)`,
+      );
+      assert.ok(envelope.content.includes("Sessions: Codex (Protostar) -> Claude Code (Auth Engine)"));
     } finally {
       bus.close();
     }

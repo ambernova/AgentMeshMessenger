@@ -40,9 +40,38 @@ export function readStdinJson<T>(): Promise<T> {
   return Promise.resolve().then(() => readStdinJsonSync<T>());
 }
 
+function shortAgentTag(clientType: string | null | undefined): string {
+  if (!clientType) return "";
+  switch (clientType) {
+    case "antigravity":
+      return "agy";
+    case "claude-code":
+      return "claude";
+    case "claude-desktop":
+      return "claude-desktop";
+    case "codex":
+      return "codex";
+    case "cursor":
+      return "cursor";
+    case "owner":
+      return "owner";
+    default:
+      return clientType;
+  }
+}
+
+function formatEndpointText(
+  project: string,
+  clientType: string | null | undefined,
+): string {
+  const tag = shortAgentTag(clientType);
+  return tag ? `${project} (${tag})` : project;
+}
+
 function formatDeliverableMessages(
   items: MessageWithDelivery[],
   config: AppConfig,
+  targetSession?: { client_type?: string | null; title?: string | null },
 ): { modelText: string; userMarkdown: string } {
   const inlineLimit = config.inline_body_limit_bytes;
   const batchLimit = config.inline_batch_limit_bytes;
@@ -52,20 +81,30 @@ function formatDeliverableMessages(
     "",
   ];
   const bannerLines: string[] = [
-    `**agy-messenger** — ${items.length} new inter-project message${items.length === 1 ? "" : "s"} received:`,
+    `**AgentMesh** — ${items.length} new inter-project message${items.length === 1 ? "" : "s"} received:`,
   ];
 
   let batchBytesUsed = 0;
 
   for (const item of items) {
     const m = item.message;
+    const fromLabel = formatEndpointText(m.from_project, item.from_client_type);
+    const toLabel = formatEndpointText(
+      m.to_project,
+      targetSession?.client_type ?? item.to_client_type,
+    );
+    const fromTitle = item.from_session_title ?? null;
+    const toTitle = targetSession?.title ?? item.to_session_title ?? null;
     const bodyBytes = Buffer.byteLength(m.body, "utf8");
     const canInline =
       bodyBytes <= inlineLimit && batchBytesUsed + bodyBytes <= batchLimit;
 
     modelLines.push(
-      `### ${m.id} | thread: ${m.thread_id} | from: ${m.from_project} | status: ${m.status} | topic: ${m.topic}`,
+      `### ${m.id} | thread: ${m.thread_id} | ${fromLabel} -> ${toLabel} | status: ${m.status} | topic: ${m.topic}`,
     );
+    if (fromTitle || toTitle) {
+      modelLines.push(`Sessions: ${fromTitle ?? "—"} -> ${toTitle ?? "—"}`);
+    }
     if (m.ref_id) {
       modelLines.push(`In-Reply-To: ${m.ref_id}`);
     }
@@ -84,8 +123,12 @@ function formatDeliverableMessages(
     }
     modelLines.push("");
 
+    const sessionNote =
+      fromTitle || toTitle
+        ? ` _(${fromTitle ?? "—"} → ${toTitle ?? "—"})_`
+        : "";
     bannerLines.push(
-      `- \`${m.id}\` from **${m.from_project}** — *${m.topic}* (\`${m.status}\`, thread \`${m.thread_id}\`)`,
+      `- \`${m.id}\` **${fromLabel} → ${toLabel}**${sessionNote} — *${m.topic}* (\`${m.status}\`, thread \`${m.thread_id}\`)`,
     );
   }
 
@@ -133,6 +176,10 @@ export function buildHookOutput(
     const { modelText, userMarkdown } = formatDeliverableMessages(
       result.deliverable_messages,
       config,
+      {
+        client_type: result.session.client_type,
+        title: result.session.title,
+      },
     );
     steps.push({
       systemMessage: {

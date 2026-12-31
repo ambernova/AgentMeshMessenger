@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { MessageBus } from "../core/bus.js";
 import { resolveExternalPushMode } from "../core/config.js";
-import type { AppConfig, MessageWithDelivery } from "../core/types.js";
+import type { AppConfig, MessageWithDelivery, SessionRecord } from "../core/types.js";
 import type { AntigravityRuntimeClient } from "./client.js";
 import {
   extractNativeSessionId,
@@ -23,22 +23,62 @@ export interface TickOutcome {
   errors: Array<{ message_id: string; error: string }>;
 }
 
+function shortAgentTag(clientType: string | null | undefined): string {
+  if (!clientType) return "";
+  switch (clientType) {
+    case "antigravity":
+      return "agy";
+    case "claude-code":
+      return "claude";
+    case "claude-desktop":
+      return "claude-desktop";
+    case "codex":
+      return "codex";
+    case "cursor":
+      return "cursor";
+    case "owner":
+      return "owner";
+    default:
+      return clientType;
+  }
+}
+
+function formatEndpointText(
+  project: string,
+  clientType: string | null | undefined,
+): string {
+  const tag = shortAgentTag(clientType);
+  return tag ? `${project} (${tag})` : project;
+}
+
 export function formatPushEnvelope(
   item: MessageWithDelivery,
   targetConversationId: string,
   config: AppConfig,
+  targetSession?: Pick<SessionRecord, "client_type" | "title">,
 ): { title: string; content: string } {
   const m = item.message;
-  const title = `agy-messenger: ${m.from_project} -> ${m.to_project} (${m.topic})`;
+  const fromClient = item.from_client_type ?? null;
+  const toClient = targetSession?.client_type ?? item.to_client_type ?? null;
+  const fromTitle = item.from_session_title ?? null;
+  const toTitle = targetSession?.title ?? item.to_session_title ?? null;
+
+  const fromLabel = formatEndpointText(m.from_project, fromClient);
+  const toLabel = formatEndpointText(m.to_project, toClient);
+
+  const title = `AgentMesh [${m.id}]: ${fromLabel} -> ${toLabel} (${m.topic})`;
   const bodyBytes = Buffer.byteLength(m.body, "utf8");
   const canInline = bodyBytes <= config.inline_body_limit_bytes;
 
   const lines: string[] = [
-    `[agy-messenger:push msg=${m.id} thread=${m.thread_id} from=${m.from_project} status=${m.status}]`,
+    `[agy-messenger:push msg=${m.id} thread=${m.thread_id} from=${fromLabel} to=${toLabel} status=${m.status}]`,
     "",
-    `New inter-project message **${m.id}** from **${m.from_project}** (topic: \`${m.topic}\`, status: \`${m.status}\`, thread: \`${m.thread_id}\`):`,
+    `New inter-project message **${m.id}** — **${fromLabel}** -> **${toLabel}** (topic: \`${m.topic}\`, status: \`${m.status}\`, thread: \`${m.thread_id}\`):`,
   ];
 
+  if (fromTitle || toTitle) {
+    lines.push(`Sessions: ${fromTitle ?? "—"} -> ${toTitle ?? "—"}`);
+  }
   if (m.ref_id) {
     lines.push(`In-Reply-To: \`${m.ref_id}\``);
   }
@@ -241,6 +281,10 @@ export class PushRouterEngine {
               item,
               candidate.conversation_id,
               config,
+              {
+                client_type: candidate.client_type,
+                title: meta.title ?? candidate.title,
+              },
             );
             try {
               await this.client.sendMessage(
@@ -414,7 +458,12 @@ export class PushRouterEngine {
             continue;
           }
 
-          const envelope = formatPushEnvelope(item, target.conversation_id, config);
+          const envelope = formatPushEnvelope(
+            item,
+            target.conversation_id,
+            config,
+            target,
+          );
           const targetCwd = target.cwd || target.workspace_paths[0] || "";
           try {
             const wakeRes = await this.externalDispatcher.wakeSession({
@@ -504,7 +553,10 @@ export class PushRouterEngine {
         if (projCfg?.allow_spawn_conversation && projCfg.project_id) {
           try {
             const placeholderConv = "<new-session>";
-            const envelope = formatPushEnvelope(item, placeholderConv, config);
+            const envelope = formatPushEnvelope(item, placeholderConv, config, {
+              client_type: "antigravity",
+              title: null,
+            });
             const spawnedId = await this.client.createConversation(
               projCfg.project_id,
               envelope.title,
