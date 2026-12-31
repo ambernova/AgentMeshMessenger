@@ -1,6 +1,6 @@
 {
   "name": "agent-mesh-messenger",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "MIT",
   "author": "AmberNova",
   "description": "AgentMeshMessenger — Local-first cross-agent message bus (Antigravity, Claude Code, Codex, MCP) with lifecycle hooks, governance gates, Unified Inbox, and Analytics",

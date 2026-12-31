@@ -1,11 +1,21 @@
 import { watch, type FSWatcher } from "node:fs";
 import { MessageBus } from "../core/bus.js";
+import { resolveExternalPushMode } from "../core/config.js";
 import type { AppConfig, MessageWithDelivery } from "../core/types.js";
 import type { AntigravityRuntimeClient } from "./client.js";
+import {
+  extractNativeSessionId,
+  isExternalSessionBusy,
+  LiveExternalDispatcher,
+  type ExternalDispatcher,
+} from "./external.js";
 
 export interface TickOutcome {
   checked: number;
   dispatched: string[];
+  woken_external: string[];
+  notified_external: string[];
+  notified_held: string[];
   held: string[];
   deferred_busy: string[];
   deferred_external: string[];
@@ -57,6 +67,7 @@ export function formatPushEnvelope(
 export class PushRouterEngine {
   private readonly homeDir?: string;
   private readonly client: AntigravityRuntimeClient;
+  private readonly externalDispatcher: ExternalDispatcher;
   private readonly onLog?: (line: string) => void;
   private runningTick = false;
   private pendingWake = false;
@@ -70,10 +81,13 @@ export class PushRouterEngine {
   constructor(options: {
     homeDir?: string;
     client: AntigravityRuntimeClient;
+    externalDispatcher?: ExternalDispatcher;
     onLog?: (line: string) => void;
   }) {
     this.homeDir = options.homeDir;
     this.client = options.client;
+    this.externalDispatcher =
+      options.externalDispatcher ?? new LiveExternalDispatcher();
     this.onLog = options.onLog;
   }
 
@@ -133,18 +147,32 @@ export class PushRouterEngine {
     const outcome: TickOutcome = {
       checked: 0,
       dispatched: [],
+      woken_external: [],
+      notified_external: [],
+      notified_held: [],
       held: [],
       deferred_busy: [],
       deferred_external: [],
       deferred_no_session: [],
       errors: [],
     };
+    const nowMs = Date.parse(nowIso) || Date.now();
 
     // Open fresh SQLite connection per tick so WAL checkpoints cleanly
     const bus = new MessageBus(this.homeDir);
     try {
       const config = bus.getConfig();
-      const eligible = bus.listPushEligibleDeliveries(nowIso);
+      const pushEligible = bus.listPushEligibleDeliveries(nowIso);
+      const extEligible = bus.listExternalPendingDeliveries(nowIso);
+      const seenIds = new Set<string>();
+      const eligible: MessageWithDelivery[] = [];
+      for (const item of [...pushEligible, ...extEligible]) {
+        if (!seenIds.has(item.message.id)) {
+          seenIds.add(item.message.id);
+          eligible.push(item);
+        }
+      }
+      eligible.sort((a, b) => a.message.seq - b.message.seq);
       outcome.checked = eligible.length;
 
       for (const item of eligible) {
@@ -319,11 +347,155 @@ export class PushRouterEngine {
           continue;
         }
 
-        // External MCP clients (Claude Code, Codex, Cursor, etc.) cannot be woken via
-        // Antigravity's agentapi; keep the delivery pending cleanly for their hook/pull
-        // without burning push retry attempts or spawning an Antigravity conversation.
+        // External MCP clients (Claude Code, Codex, Cursor, etc.):
+        // Respect per-project / global external_push_mode: passive | notify | wake
         if (externalCandidates.length > 0) {
-          outcome.deferred_external.push(msg.id);
+          const extMode = resolveExternalPushMode(del.to_project, config);
+          if (extMode === "passive") {
+            outcome.deferred_external.push(msg.id);
+            continue;
+          }
+
+          // Prefer sessions that have a real native UUID (captured via hooks)
+          const sortedExternal = [...externalCandidates].sort((a, b) => {
+            const aNative = extractNativeSessionId(a) ? 1 : 0;
+            const bNative = extractNativeSessionId(b) ? 1 : 0;
+            if (aNative !== bNative) return bNative - aNative;
+            return b.last_seen_at.localeCompare(a.last_seen_at);
+          });
+          const target = sortedExternal[0]!;
+          const nativeId = extractNativeSessionId(target);
+
+          if (extMode === "notify" || !nativeId) {
+            if (!bus.hasNotificationReceipt(msg.id, "external_notify")) {
+              await this.externalDispatcher.sendOsNotification({
+                title: "AgentMeshMessenger — Message Waiting",
+                subtitle: `${msg.from_project} → ${del.to_project} (${target.client_type})`,
+                body: `${msg.id}: ${msg.topic}`,
+              });
+              bus.recordNotificationReceipt(msg.id, "external_notify");
+              bus.audit.log("external_notified", {
+                message_id: msg.id,
+                to_project: del.to_project,
+                client_type: target.client_type,
+                target_conversation_id: target.conversation_id,
+                reason: !nativeId ? "NO_NATIVE_SESSION_ID" : "NOTIFY_MODE",
+              });
+              outcome.notified_external.push(msg.id);
+            }
+            outcome.deferred_external.push(msg.id);
+            continue;
+          }
+
+          // extMode === "wake" with verified native session UUID
+          if (
+            isExternalSessionBusy(
+              target,
+              nowMs,
+              config.router.external_busy_stale_seconds,
+            )
+          ) {
+            const delay = this.getBackoffSeconds(del.attempts, config);
+            bus.scheduleDeliveryRetry(
+              msg.id,
+              delay,
+              "TARGET_BUSY_RUNNING",
+              config.router.max_attempts,
+              false,
+            );
+            bus.audit.log("external_push_deferred_busy", {
+              message_id: msg.id,
+              to_project: del.to_project,
+              client_type: target.client_type,
+              target_conversation_id: target.conversation_id,
+              delay_seconds: delay,
+            });
+            outcome.deferred_busy.push(msg.id);
+            continue;
+          }
+
+          const envelope = formatPushEnvelope(item, target.conversation_id, config);
+          const targetCwd = target.cwd || target.workspace_paths[0] || "";
+          try {
+            const wakeRes = await this.externalDispatcher.wakeSession({
+              clientType: target.client_type,
+              nativeSessionId: nativeId,
+              conversationId: target.conversation_id,
+              cwd: targetCwd,
+              prompt: envelope.content,
+              claudeWakeMode: config.router.claude_wake_mode,
+              claudePermissionMode: config.router.claude_permission_mode,
+            });
+            const marked = bus.markDeliveryDispatched(
+              msg.id,
+              target.conversation_id,
+              del.idempotency_key,
+            );
+            bus.updateSessionRuntimeMetadata(target.conversation_id, {
+              live_run_state: "RUN_STATE_RUNNING",
+            });
+            if (marked) {
+              bus.audit.log("external_push_dispatched", {
+                message_id: msg.id,
+                thread_id: msg.thread_id,
+                to_project: del.to_project,
+                client_type: target.client_type,
+                target_conversation_id: target.conversation_id,
+                native_session_id: nativeId,
+                method: wakeRes.method,
+              });
+              outcome.dispatched.push(msg.id);
+              outcome.woken_external.push(msg.id);
+              this.log(
+                `Woke ${target.client_type} session ${nativeId} for ${msg.id} (${msg.from_project} -> ${del.to_project}) via ${wakeRes.method}`,
+              );
+              if (
+                config.router.notify_on_external_wake &&
+                !bus.hasNotificationReceipt(msg.id, "external_notify")
+              ) {
+                await this.externalDispatcher.sendOsNotification({
+                  title: `AgentMeshMessenger — Woke ${target.client_type}`,
+                  subtitle: `${msg.from_project} → ${del.to_project} (${msg.id})`,
+                  body: msg.topic,
+                });
+                bus.recordNotificationReceipt(msg.id, "external_notify");
+                outcome.notified_external.push(msg.id);
+              }
+            }
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const delay = this.getBackoffSeconds(del.attempts, config);
+            const retry = bus.scheduleDeliveryRetry(
+              msg.id,
+              delay,
+              `EXTERNAL_WAKE_ERROR: ${errMsg}`,
+              config.router.max_attempts,
+              true,
+            );
+            bus.audit.log("external_push_error", {
+              message_id: msg.id,
+              to_project: del.to_project,
+              client_type: target.client_type,
+              target_conversation_id: target.conversation_id,
+              attempts: retry.attempts,
+              next_state: retry.state,
+              error: errMsg,
+            });
+            outcome.errors.push({ message_id: msg.id, error: errMsg });
+            this.log(
+              `Error waking ${target.client_type} for ${msg.id}: ${errMsg} (next_state=${retry.state})`,
+            );
+            // Fallback OS notification so operator still has instant visibility
+            if (!bus.hasNotificationReceipt(msg.id, "external_notify")) {
+              await this.externalDispatcher.sendOsNotification({
+                title: `AgentMeshMessenger — Action Needed (${target.client_type})`,
+                subtitle: `${msg.from_project} → ${del.to_project} (${msg.id})`,
+                body: `Auto-wake failed; open session for: ${msg.topic}`,
+              });
+              bus.recordNotificationReceipt(msg.id, "external_notify");
+              outcome.notified_external.push(msg.id);
+            }
+          }
           continue;
         }
 
@@ -387,6 +559,29 @@ export class PushRouterEngine {
           false,
         );
         outcome.deferred_no_session.push(msg.id);
+      }
+
+      // Instant OS Visibility: one-time alert for any newly held owner-gate messages
+      if (config.router.notify_on_held) {
+        const unnotifiedHeld = bus.listUnnotifiedHeldDeliveries();
+        for (const heldItem of unnotifiedHeld) {
+          const hm = heldItem.message;
+          const hd = heldItem.delivery;
+          await this.externalDispatcher.sendOsNotification({
+            title: "AgentMeshMessenger — Owner Approval Needed",
+            subtitle: `${hm.from_project} → ${hm.to_project} (${hd.hold_reason ?? hm.status})`,
+            body: `${hm.id}: ${hm.topic}`,
+          });
+          bus.recordNotificationReceipt(hm.id, "held_owner");
+          bus.audit.log("owner_gate_notified", {
+            message_id: hm.id,
+            thread_id: hm.thread_id,
+            from_project: hm.from_project,
+            to_project: hm.to_project,
+            hold_reason: hd.hold_reason,
+          });
+          outcome.notified_held.push(hm.id);
+        }
       }
     } finally {
       bus.close();

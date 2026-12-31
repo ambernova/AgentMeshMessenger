@@ -1,0 +1,276 @@
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import type {
+  ClaudePermissionMode,
+  ClaudeWakeMode,
+  SessionRecord,
+} from "../core/types.js";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface ExternalWakeRequest {
+  clientType: string;
+  nativeSessionId: string;
+  conversationId: string;
+  cwd: string;
+  prompt: string;
+  claudeWakeMode: ClaudeWakeMode;
+  claudePermissionMode: ClaudePermissionMode;
+}
+
+export interface ExternalWakeResult {
+  method: string;
+  output?: string;
+}
+
+export interface OsNotificationRequest {
+  title: string;
+  subtitle: string;
+  body: string;
+}
+
+export interface ExternalDispatcher {
+  wakeSession(req: ExternalWakeRequest): Promise<ExternalWakeResult>;
+  sendOsNotification(req: OsNotificationRequest): Promise<boolean>;
+}
+
+/**
+ * Extracts a native Claude Code or Codex session UUID from our stored
+ * conversation_id (e.g., "claude-<uuid>", "codex-<uuid>", or raw "<uuid>").
+ * Returns null for synthetic fallback IDs like "codex-a9fee382" or Cursor.
+ */
+export function extractNativeSessionId(session: SessionRecord): string | null {
+  const raw = session.conversation_id.trim();
+  if (!raw) return null;
+  if (session.client_type === "claude-code") {
+    const stripped = raw.startsWith("claude-") ? raw.slice("claude-".length) : raw;
+    return UUID_RE.test(stripped) ? stripped : null;
+  }
+  if (session.client_type === "codex") {
+    const stripped = raw.startsWith("codex-") ? raw.slice("codex-".length) : raw;
+    return UUID_RE.test(stripped) ? stripped : null;
+  }
+  return null;
+}
+
+/**
+ * Returns true if an external session is actively mid-turn (hook-reported
+ * RUN_STATE_RUNNING) and that state has not gone stale (e.g. from a crash
+ * before Stop fired).
+ */
+export function isExternalSessionBusy(
+  session: SessionRecord,
+  nowMs: number,
+  staleSeconds: number,
+): boolean {
+  if (
+    session.live_run_state !== "RUN_STATE_RUNNING" &&
+    session.live_run_state !== "RUN_STATE_CANCELLING"
+  ) {
+    return false;
+  }
+  const stamp = session.live_state_updated_at ?? session.last_seen_at;
+  const stampMs = Date.parse(stamp);
+  if (Number.isNaN(stampMs)) {
+    return false;
+  }
+  return nowMs - stampMs < staleSeconds * 1000;
+}
+
+function execFileAsync(
+  command: string,
+  args: string[],
+  options: { cwd?: string; timeoutMs?: number },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, reject) => {
+    execFile(
+      command,
+      args,
+      {
+        cwd: options.cwd && existsSync(options.cwd) ? options.cwd : undefined,
+        timeout: options.timeoutMs ?? 20_000,
+        maxBuffer: 1024 * 1024,
+        env: process.env,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = (stderr || stdout || err.message).trim();
+          reject(new Error(`${command} failed: ${detail}`));
+          return;
+        }
+        resolvePromise({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      },
+    );
+  });
+}
+
+function spawnDetached(
+  command: string,
+  args: string[],
+  cwd?: string,
+): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(command, args, {
+      cwd: cwd && existsSync(cwd) ? cwd : undefined,
+      detached: true,
+      stdio: "ignore",
+      env: process.env,
+    });
+    let settled = false;
+    child.once("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    child.once("spawn", () => {
+      if (!settled) {
+        settled = true;
+        child.unref();
+        resolvePromise();
+      }
+    });
+  });
+}
+
+export class LiveExternalDispatcher implements ExternalDispatcher {
+  async wakeSession(req: ExternalWakeRequest): Promise<ExternalWakeResult> {
+    if (req.clientType === "codex") {
+      // Primary: native `codex queue --thread <uuid> --message <prompt> --resume`
+      const queueArgs = [
+        "queue",
+        "--thread",
+        req.nativeSessionId,
+        "--message",
+        req.prompt,
+        "--resume",
+      ];
+      if (req.cwd && existsSync(req.cwd)) {
+        queueArgs.push("-C", req.cwd);
+      }
+      try {
+        const res = await execFileAsync("codex", queueArgs, {
+          cwd: req.cwd,
+          timeoutMs: 25_000,
+        });
+        return {
+          method: "codex-queue-resume",
+          output: res.stdout.trim().slice(0, 300),
+        };
+      } catch (queueErr) {
+        // Fallback: detached `codex exec resume <uuid> <prompt>`
+        try {
+          await spawnDetached(
+            "codex",
+            ["exec", "resume", req.nativeSessionId, req.prompt],
+            req.cwd,
+          );
+          return {
+            method: "codex-exec-resume",
+            output: `fallback after queue error: ${queueErr instanceof Error ? queueErr.message : String(queueErr)}`.slice(0, 300),
+          };
+        } catch (execErr) {
+          throw new Error(
+            `Codex wake failed (queue: ${queueErr instanceof Error ? queueErr.message : String(queueErr)}; exec resume: ${execErr instanceof Error ? execErr.message : String(execErr)})`,
+          );
+        }
+      }
+    }
+
+    if (req.clientType === "claude-code") {
+      if (req.claudeWakeMode === "bg") {
+        try {
+          const res = await execFileAsync(
+            "claude",
+            ["--bg", "--resume", req.nativeSessionId, req.prompt],
+            { cwd: req.cwd, timeoutMs: 25_000 },
+          );
+          return {
+            method: "claude-bg-resume",
+            output: res.stdout.trim().slice(0, 300),
+          };
+        } catch (bgErr) {
+          // Fallback to detached print-mode resume with safe permission mode
+          await spawnDetached(
+            "claude",
+            [
+              "-p",
+              "--resume",
+              req.nativeSessionId,
+              "--permission-mode",
+              req.claudePermissionMode,
+              req.prompt,
+            ],
+            req.cwd,
+          );
+          return {
+            method: "claude-print-resume-fallback",
+            output: `fallback after bg error: ${bgErr instanceof Error ? bgErr.message : String(bgErr)}`.slice(0, 300),
+          };
+        }
+      }
+
+      // Explicit print-mode detached resume (never uses --dangerously-skip-permissions)
+      await spawnDetached(
+        "claude",
+        [
+          "-p",
+          "--resume",
+          req.nativeSessionId,
+          "--permission-mode",
+          req.claudePermissionMode,
+          req.prompt,
+        ],
+        req.cwd,
+      );
+      return {
+        method: "claude-print-resume",
+      };
+    }
+
+    throw new Error(
+      `Unsupported external client for auto-wake: '${req.clientType}'`,
+    );
+  }
+
+  async sendOsNotification(req: OsNotificationRequest): Promise<boolean> {
+    if (
+      process.env.AGY_DISABLE_OS_NOTIFY === "1" ||
+      process.execArgv.includes("--test")
+    ) {
+      return false;
+    }
+    const clean = (s: string, max: number) =>
+      s.replace(/[\r\n]+/g, " ").trim().slice(0, max);
+    const title = clean(req.title, 100);
+    const subtitle = clean(req.subtitle, 120);
+    const body = clean(req.body, 200);
+
+    try {
+      if (process.platform === "darwin") {
+        // Pass text strictly via argv — zero AppleScript quoting/injection risk
+        const script =
+          "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\nend run";
+        await execFileAsync(
+          "osascript",
+          ["-e", script, body, title, subtitle],
+          { timeoutMs: 5_000 },
+        );
+        return true;
+      }
+      if (process.platform === "linux") {
+        await execFileAsync(
+          "notify-send",
+          [title, `${subtitle ? `${subtitle}\n` : ""}${body}`],
+          { timeoutMs: 5_000 },
+        );
+        return true;
+      }
+      return false;
+    } catch {
+      // OS notifications are strictly best-effort and must never disrupt the router
+      return false;
+    }
+  }
+}

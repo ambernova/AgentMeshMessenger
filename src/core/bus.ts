@@ -7,6 +7,7 @@ import { AuditLogger } from "./audit.js";
 import {
   loadConfig,
   resolveEffectiveDeliveryMode,
+  resolveExternalPushMode,
   resolveProjectAlias,
 } from "./config.js";
 import { hasMessagesFts, openBusDatabase, withImmediateTransaction } from "./db.js";
@@ -19,11 +20,14 @@ import type {
   AnalyticsReport,
   AppConfig,
   AuditEvent,
+  ClaudePermissionMode,
+  ClaudeWakeMode,
   DeliveryMode,
   DeliveryRecord,
   DeliveryState,
   DeliveryStatusRecord,
   EffectiveDeliveryMode,
+  ExternalPushMode,
   MessageRecord,
   MessageStatus,
   MessageWithDelivery,
@@ -1694,6 +1698,80 @@ export class MessageBus {
     return rows.map(mapJoinedRow);
   }
 
+  /**
+   * Returns pending deliveries (including effective_mode='passive') whose target
+   * project has external_push_mode != 'passive' and at least one active external
+   * (non-Antigravity) session.
+   */
+  listExternalPendingDeliveries(nowIso = new Date().toISOString()): MessageWithDelivery[] {
+    const cfg = this.getConfig();
+    const rows = this.db
+      .prepare(
+        `${JOINED_SELECT}
+         WHERE d.state = 'pending'
+           AND (d.deliver_after IS NULL OR d.deliver_after <= ?)
+           AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
+           AND EXISTS (
+             SELECT 1 FROM sessions s
+             WHERE s.project_alias = d.to_project
+               AND s.accept_incoming = 1
+               AND s.is_subagent = 0
+               AND s.is_archived = 0
+               AND s.client_type != 'antigravity'
+               AND s.conversation_id != m.from_conversation_id
+           )
+         ORDER BY m.seq ASC`,
+      )
+      .all(nowIso, nowIso) as unknown as JoinedMessageRow[];
+    return rows
+      .map(mapJoinedRow)
+      .filter(
+        (item) => resolveExternalPushMode(item.delivery.to_project, cfg) !== "passive",
+      );
+  }
+
+  listUnnotifiedHeldDeliveries(): MessageWithDelivery[] {
+    const rows = this.db
+      .prepare(
+        `${JOINED_SELECT}
+         WHERE d.state = 'held_owner'
+           AND NOT EXISTS (
+             SELECT 1 FROM notification_receipts nr
+             WHERE nr.message_id = m.id AND nr.kind = 'held_owner'
+           )
+         ORDER BY m.seq ASC`,
+      )
+      .all() as unknown as JoinedMessageRow[];
+    return rows.map(mapJoinedRow);
+  }
+
+  hasNotificationReceipt(
+    messageId: string,
+    kind: "held_owner" | "external_notify",
+  ): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT 1 AS found FROM notification_receipts WHERE message_id = ? AND kind = ?",
+      )
+      .get(messageId, kind) as { found: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  recordNotificationReceipt(
+    messageId: string,
+    kind: "held_owner" | "external_notify",
+  ): void {
+    const now = new Date().toISOString();
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO notification_receipts (message_id, kind, notified_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(messageId, kind, now);
+    });
+  }
+
   getThread(threadId: string): ThreadRecord | null {
     const row = this.db
       .prepare("SELECT * FROM threads WHERE thread_id = ?")
@@ -2235,6 +2313,78 @@ export class MessageBus {
       project_alias: alias,
       delivery_mode: mode,
     });
+    return cfg;
+  }
+
+  setExternalPushMode(
+    projectAliasOrGlobal: string,
+    mode: ExternalPushMode | null,
+  ): AppConfig {
+    const target = projectAliasOrGlobal.trim();
+    if (!target) {
+      throw new BusError("INVALID_INPUT", "project_alias (or '*') is required.");
+    }
+    const cfg = this.getConfig();
+    if (target === "*") {
+      if (!mode) {
+        throw new BusError("INVALID_INPUT", "Global external_push_mode cannot be null.");
+      }
+      cfg.router.external_push_mode = mode;
+    } else {
+      if (!cfg.projects[target]) {
+        if (mode) {
+          cfg.projects[target] = {
+            paths: [],
+            external_push_mode: mode,
+            allow_push: true,
+            allow_spawn_conversation: false,
+          };
+        }
+      } else if (mode === null) {
+        delete cfg.projects[target]!.external_push_mode;
+      } else {
+        cfg.projects[target]!.external_push_mode = mode;
+      }
+    }
+    writeFileSync(this.paths.configPath, `${JSON.stringify(cfg, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    this.audit.log("external_push_mode_updated", {
+      target,
+      external_push_mode: mode ?? "inherit",
+    });
+    return cfg;
+  }
+
+  updateRouterNotificationConfig(patch: {
+    external_push_mode?: ExternalPushMode;
+    notify_on_held?: boolean;
+    notify_on_external_wake?: boolean;
+    claude_wake_mode?: ClaudeWakeMode;
+    claude_permission_mode?: ClaudePermissionMode;
+  }): AppConfig {
+    const cfg = this.getConfig();
+    if (patch.external_push_mode !== undefined) {
+      cfg.router.external_push_mode = patch.external_push_mode;
+    }
+    if (patch.notify_on_held !== undefined) {
+      cfg.router.notify_on_held = patch.notify_on_held;
+    }
+    if (patch.notify_on_external_wake !== undefined) {
+      cfg.router.notify_on_external_wake = patch.notify_on_external_wake;
+    }
+    if (patch.claude_wake_mode !== undefined) {
+      cfg.router.claude_wake_mode = patch.claude_wake_mode;
+    }
+    if (patch.claude_permission_mode !== undefined) {
+      cfg.router.claude_permission_mode = patch.claude_permission_mode;
+    }
+    writeFileSync(this.paths.configPath, `${JSON.stringify(cfg, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    this.audit.log("router_notification_config_updated", patch);
     return cfg;
   }
 

@@ -92,6 +92,8 @@ Commands:
   ui [--port <port>] [--no-open]      Launch local loopback web UI (127.0.0.1) for Inbox & Analytics
   setup-client <claude|claude-desktop|codex|cursor|mcp> [--cwd <dir>] [--role <role>]
                                       Print locked-down agent-only MCP config snippet for external AI clients
+  external-push <passive|notify|wake|inherit> [--project <alias>] [--notify-held on|off] [--notify-wake on|off] [--claude-mode bg|print]
+                                      Configure autonomous external wake (Claude Code / Codex) & OS notifications
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
   install [--client antigravity|claude|codex|all] [--target <dir>] [--symlink]
@@ -1046,6 +1048,73 @@ async function main(): Promise<void> {
             console.log(`Exported ${result.exported_count} message(s):`);
             for (const f of result.files) {
               console.log(`  ${f.message_id} -> ${f.file_path}`);
+            }
+          }
+          break;
+        }
+
+        case "external-push": {
+          const modeArg = positionals[0]?.trim().toLowerCase();
+          const project = getStringFlag(flags, "project");
+          const notifyHeldFlag = getStringFlag(flags, "notify-held");
+          const notifyWakeFlag = getStringFlag(flags, "notify-wake");
+          const claudeModeFlag = getStringFlag(flags, "claude-mode");
+
+          if (
+            modeArg &&
+            modeArg !== "passive" &&
+            modeArg !== "notify" &&
+            modeArg !== "wake" &&
+            modeArg !== "inherit"
+          ) {
+            throw new BusError(
+              "INVALID_INPUT",
+              "Usage: agent-mesh-messenger external-push <passive|notify|wake|inherit> [--project <alias>] [--notify-held on|off] [--notify-wake on|off] [--claude-mode bg|print]",
+            );
+          }
+          if (claudeModeFlag && claudeModeFlag !== "bg" && claudeModeFlag !== "print") {
+            throw new BusError("INVALID_INPUT", "Invalid --claude-mode. Use 'bg' or 'print'.");
+          }
+
+          let cfg = bus.getConfig();
+          if (project) {
+            if (!modeArg) {
+              throw new BusError("INVALID_INPUT", "Specify mode (passive|notify|wake|inherit) with --project.");
+            }
+            cfg = bus.setExternalPushMode(
+              project,
+              modeArg === "inherit" ? null : (modeArg as "passive" | "notify" | "wake"),
+            );
+          } else {
+            cfg = bus.updateRouterNotificationConfig({
+              external_push_mode:
+                modeArg && modeArg !== "inherit"
+                  ? (modeArg as "passive" | "notify" | "wake")
+                  : undefined,
+              notify_on_held:
+                notifyHeldFlag !== undefined
+                  ? notifyHeldFlag === "on" || notifyHeldFlag === "true"
+                  : undefined,
+              notify_on_external_wake:
+                notifyWakeFlag !== undefined
+                  ? notifyWakeFlag === "on" || notifyWakeFlag === "true"
+                  : undefined,
+              claude_wake_mode: claudeModeFlag as "bg" | "print" | undefined,
+            });
+          }
+
+          if (asJson) {
+            console.log(JSON.stringify({ router: cfg.router, project: project ?? "*" }, null, 2));
+          } else {
+            console.log("External push & notification settings:");
+            console.log(`  Global external_push_mode: ${cfg.router.external_push_mode}`);
+            console.log(`  Claude wake mode:          ${cfg.router.claude_wake_mode} (permission: ${cfg.router.claude_permission_mode})`);
+            console.log(`  Notify on held gates:      ${cfg.router.notify_on_held ? "ON" : "OFF"}`);
+            console.log(`  Notify on external wake:   ${cfg.router.notify_on_external_wake ? "ON" : "OFF"}`);
+            if (project) {
+              console.log(
+                `  Project '${project}' override: ${cfg.projects[project]?.external_push_mode ?? "inherit"}`,
+              );
             }
           }
           break;

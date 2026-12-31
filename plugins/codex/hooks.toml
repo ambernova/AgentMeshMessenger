@@ -11,3 +11,10 @@
   name = "agent-mesh-prompt-submit"
   run = "node ./bin/hook-codex.mjs"
   fail_on_error = false
+
+[Stop]
+[[Stop.matchers]]
+  [[Stop.matchers.handlers]]
+  name = "agent-mesh-stop"
+  run = "node ./bin/hook-codex.mjs --event Stop"
+  fail_on_error = false

@@ -12,6 +12,21 @@ export const DELIVERY_MODES = ["auto", "passive", "push"] as const;
 export type DeliveryMode = (typeof DELIVERY_MODES)[number];
 export type EffectiveDeliveryMode = "passive" | "push";
 
+export const EXTERNAL_PUSH_MODES = ["passive", "notify", "wake"] as const;
+export type ExternalPushMode = (typeof EXTERNAL_PUSH_MODES)[number];
+
+export const CLAUDE_WAKE_MODES = ["bg", "print"] as const;
+export type ClaudeWakeMode = (typeof CLAUDE_WAKE_MODES)[number];
+
+export const CLAUDE_PERMISSION_MODES = [
+  "acceptEdits",
+  "auto",
+  "plan",
+  "manual",
+  "dontAsk",
+] as const;
+export type ClaudePermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number];
+
 export const DELIVERY_STATES = [
   "pending",
   "held_owner",
@@ -24,6 +39,7 @@ export type DeliveryState = (typeof DELIVERY_STATES)[number];
 export interface ProjectConfig {
   paths: string[];
   delivery_mode?: EffectiveDeliveryMode;
+  external_push_mode?: ExternalPushMode;
   allow_push?: boolean;
   allow_spawn_conversation?: boolean;
   project_id?: string;
@@ -46,6 +62,18 @@ export interface RouterConfig {
   max_attempts: number;
   as_user: boolean;
   spawn_model: string;
+  /** Default push handling for external sessions (Claude Code, Codex, Cursor): passive | notify | wake */
+  external_push_mode: ExternalPushMode;
+  /** Fire a one-time OS notification whenever a message is held for owner approval */
+  notify_on_held: boolean;
+  /** Fire an OS notification when an external session is woken or falls back to notify */
+  notify_on_external_wake: boolean;
+  /** How to wake Claude Code sessions: 'bg' (claude --bg --resume) or 'print' (claude -p --resume) */
+  claude_wake_mode: ClaudeWakeMode;
+  /** Permission mode passed when claude_wake_mode === 'print' (never bypasses permissions) */
+  claude_permission_mode: ClaudePermissionMode;
+  /** Seconds before a hook-reported RUN_STATE_RUNNING on an external session is considered stale */
+  external_busy_stale_seconds: number;
 }
 
 export interface RetentionConfig {

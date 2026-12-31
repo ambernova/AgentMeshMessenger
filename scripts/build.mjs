@@ -198,7 +198,7 @@ writeFileSync(
           source: "./plugins/agent-mesh-messenger",
           description:
             "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
-          version: "0.3.0",
+          version: "0.4.0",
         },
       ],
     },

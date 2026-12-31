@@ -9,28 +9,35 @@ interface CodexHookStdinPayload {
   hook_event_name?: string;
 }
 
-function parseDataDirArg(argv: string[]): string | undefined {
+function parseCliArgs(argv: string[]): { dataDir?: string; eventOverride?: string } {
+  let dataDir: string | undefined;
+  let eventOverride: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--data-dir" && argv[i + 1]) {
-      return argv[i + 1];
-    }
-    if (arg?.startsWith("--data-dir=")) {
-      return arg.slice("--data-dir=".length);
+      dataDir = argv[++i];
+    } else if (arg?.startsWith("--data-dir=")) {
+      dataDir = arg.slice("--data-dir=".length);
+    } else if (arg === "--event" && argv[i + 1]) {
+      eventOverride = argv[++i];
+    } else if (arg?.startsWith("--event=")) {
+      eventOverride = arg.slice("--event=".length);
     }
   }
-  return undefined;
+  return { dataDir, eventOverride };
 }
 
 async function main(): Promise<void> {
   try {
     const payload = await readStdinJson<CodexHookStdinPayload>();
+    const { dataDir, eventOverride } = parseCliArgs(process.argv.slice(2));
     const rawSessionId =
       payload.session_id?.trim() ||
       payload.thread_id?.trim() ||
       payload.conversation_id?.trim();
     const cwd = payload.cwd?.trim() || process.cwd();
-    const hookEventName = payload.hook_event_name?.trim() || "UserPromptSubmit";
+    const hookEventName =
+      payload.hook_event_name?.trim() || eventOverride || "UserPromptSubmit";
 
     if (!rawSessionId) {
       process.stdout.write("{}\n");
@@ -41,9 +48,33 @@ async function main(): Promise<void> {
       ? rawSessionId
       : `codex-${rawSessionId}`;
 
-    const dataDir = parseDataDirArg(process.argv.slice(2));
     const bus = new MessageBus(dataDir);
     try {
+      // Stop hook: mark Codex session IDLE so the Push Router can safely queue/resume it
+      if (hookEventName === "Stop" || hookEventName === "SessionEnd") {
+        bus.registerOrTouchSession({
+          conversation_id: conversationId,
+          workspace_paths: cwd ? [cwd] : [],
+          cwd,
+          client_type: "codex",
+          live_run_state: "RUN_STATE_IDLE",
+        });
+        process.stdout.write("{}\n");
+        return;
+      }
+
+      const liveState =
+        hookEventName === "SessionStart"
+          ? "RUN_STATE_IDLE"
+          : "RUN_STATE_RUNNING";
+      bus.registerOrTouchSession({
+        conversation_id: conversationId,
+        workspace_paths: cwd ? [cwd] : [],
+        cwd,
+        client_type: "codex",
+        live_run_state: liveState,
+      });
+
       const result = bus.collectForHookInjection(
         conversationId,
         cwd ? [cwd] : [],

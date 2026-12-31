@@ -3,8 +3,11 @@ import { basename, posix, resolve, win32 } from "node:path";
 import { expandTilde } from "./paths.js";
 import type {
   AppConfig,
+  ClaudePermissionMode,
+  ClaudeWakeMode,
   DeliveryMode,
   EffectiveDeliveryMode,
+  ExternalPushMode,
   ProjectConfig,
 } from "./types.js";
 
@@ -25,6 +28,12 @@ export const DEFAULT_CONFIG: AppConfig = {
     max_attempts: 20,
     as_user: false,
     spawn_model: "flash",
+    external_push_mode: "passive",
+    notify_on_held: true,
+    notify_on_external_wake: true,
+    claude_wake_mode: "bg",
+    claude_permission_mode: "acceptEdits",
+    external_busy_stale_seconds: 600,
   },
   retention: {
     archive_after_days: 30,
@@ -54,6 +63,12 @@ export function loadConfig(configPath: string): AppConfig {
         delivery_mode: proj.delivery_mode === "push" || proj.delivery_mode === "passive"
           ? proj.delivery_mode
           : undefined,
+        external_push_mode:
+          proj.external_push_mode === "passive" ||
+          proj.external_push_mode === "notify" ||
+          proj.external_push_mode === "wake"
+            ? proj.external_push_mode
+            : undefined,
         allow_push: typeof proj.allow_push === "boolean" ? proj.allow_push : undefined,
         allow_spawn_conversation:
           typeof proj.allow_spawn_conversation === "boolean"
@@ -122,6 +137,32 @@ export function loadConfig(configPath: string): AppConfig {
         typeof parsed.router?.spawn_model === "string" && parsed.router.spawn_model.trim()
           ? parsed.router.spawn_model.trim()
           : DEFAULT_CONFIG.router.spawn_model,
+      external_push_mode: parseExternalPushMode(
+        parsed.router?.external_push_mode,
+        DEFAULT_CONFIG.router.external_push_mode,
+      ),
+      notify_on_held:
+        typeof parsed.router?.notify_on_held === "boolean"
+          ? parsed.router.notify_on_held
+          : DEFAULT_CONFIG.router.notify_on_held,
+      notify_on_external_wake:
+        typeof parsed.router?.notify_on_external_wake === "boolean"
+          ? parsed.router.notify_on_external_wake
+          : DEFAULT_CONFIG.router.notify_on_external_wake,
+      claude_wake_mode: parseClaudeWakeMode(
+        parsed.router?.claude_wake_mode,
+        DEFAULT_CONFIG.router.claude_wake_mode,
+      ),
+      claude_permission_mode: parseClaudePermissionMode(
+        parsed.router?.claude_permission_mode,
+        DEFAULT_CONFIG.router.claude_permission_mode,
+      ),
+      external_busy_stale_seconds:
+        typeof parsed.router?.external_busy_stale_seconds === "number" &&
+        Number.isInteger(parsed.router.external_busy_stale_seconds) &&
+        parsed.router.external_busy_stale_seconds >= 30
+          ? parsed.router.external_busy_stale_seconds
+          : DEFAULT_CONFIG.router.external_busy_stale_seconds,
     },
     retention: {
       archive_after_days:
@@ -252,6 +293,53 @@ export function resolveProjectAlias(
     return "unknown";
   }
   return slugifyAlias(crossPlatformBasename(primary));
+}
+
+export function resolveExternalPushMode(
+  toProject: string,
+  config: AppConfig,
+): ExternalPushMode {
+  const proj = config.projects[toProject];
+  if (proj?.external_push_mode) {
+    return proj.external_push_mode;
+  }
+  return config.router.external_push_mode;
+}
+
+function parseExternalPushMode(
+  raw: unknown,
+  fallback: ExternalPushMode,
+): ExternalPushMode {
+  if (raw === "passive" || raw === "notify" || raw === "wake") {
+    return raw;
+  }
+  return fallback;
+}
+
+function parseClaudeWakeMode(
+  raw: unknown,
+  fallback: ClaudeWakeMode,
+): ClaudeWakeMode {
+  if (raw === "bg" || raw === "print") {
+    return raw;
+  }
+  return fallback;
+}
+
+function parseClaudePermissionMode(
+  raw: unknown,
+  fallback: ClaudePermissionMode,
+): ClaudePermissionMode {
+  if (
+    raw === "acceptEdits" ||
+    raw === "auto" ||
+    raw === "plan" ||
+    raw === "manual" ||
+    raw === "dontAsk"
+  ) {
+    return raw;
+  }
+  return fallback;
 }
 
 export function resolveEffectiveDeliveryMode(

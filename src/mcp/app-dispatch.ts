@@ -3,7 +3,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { BusError, MessageBus } from "../core/bus.js";
-import { DELIVERY_MODES, MESSAGE_STATUSES } from "../core/types.js";
+import {
+  CLAUDE_PERMISSION_MODES,
+  CLAUDE_WAKE_MODES,
+  DELIVERY_MODES,
+  EXTERNAL_PUSH_MODES,
+  MESSAGE_STATUSES,
+} from "../core/types.js";
 import { LiveAntigravityClient } from "../router/client.js";
 
 export function loadInboxHtml(): string {
@@ -111,6 +117,14 @@ const APP_TOOL_SCHEMAS = {
     include_archived: z.boolean().optional().default(true),
     limit: z.number().int().min(1).max(100).optional().default(30),
   }),
+  app_set_external_push_config: z.object({
+    project_alias: z.string().min(1).optional(),
+    external_push_mode: z.enum([...EXTERNAL_PUSH_MODES, "inherit"]).optional(),
+    notify_on_held: z.boolean().optional(),
+    notify_on_external_wake: z.boolean().optional(),
+    claude_wake_mode: z.enum(CLAUDE_WAKE_MODES).optional(),
+    claude_permission_mode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
+  }),
 } as const;
 
 export type AppToolName = keyof typeof APP_TOOL_SCHEMAS;
@@ -166,6 +180,7 @@ export async function executeAppTool(
             group: proj.group ?? null,
             default_role: proj.default_role ?? null,
             delivery_mode: proj.delivery_mode ?? cfg.default_delivery_mode,
+            external_push_mode: proj.external_push_mode ?? null,
             allow_push: proj.allow_push !== false,
             allow_spawn_conversation: Boolean(proj.allow_spawn_conversation),
           }))
@@ -176,6 +191,7 @@ export async function executeAppTool(
         return {
           home_dir: bus.paths.homeDir,
           mirror_enabled: cfg.mirror.enabled,
+          router: cfg.router,
           retention: cfg.retention,
           storage_stats: storageStats,
           threads,
@@ -192,7 +208,7 @@ export async function executeAppTool(
       const sessionsWithState = await Promise.all(
         base.sessions.map(async (s, idx) => {
           const probed =
-            idx < 20
+            idx < 20 && (!s.client_type || s.client_type === "antigravity")
               ? await runtimeClient.getConversationRunState(s.conversation_id)
               : "UNAVAILABLE";
           const runState =
@@ -320,6 +336,33 @@ export async function executeAppTool(
     case "app_search_messages": {
       const args = APP_TOOL_SCHEMAS.app_search_messages.parse(parsedObj);
       return withBus((bus) => bus.searchMessages({ ...args, is_owner: true }));
+    }
+
+    case "app_set_external_push_config": {
+      const args = APP_TOOL_SCHEMAS.app_set_external_push_config.parse(parsedObj);
+      return withBus((bus) => {
+        let cfg = bus.getConfig();
+        if (args.project_alias && args.project_alias !== "*") {
+          if (args.external_push_mode) {
+            cfg = bus.setExternalPushMode(
+              args.project_alias,
+              args.external_push_mode === "inherit" ? null : args.external_push_mode,
+            );
+          }
+        } else {
+          cfg = bus.updateRouterNotificationConfig({
+            external_push_mode:
+              args.external_push_mode && args.external_push_mode !== "inherit"
+                ? args.external_push_mode
+                : undefined,
+            notify_on_held: args.notify_on_held,
+            notify_on_external_wake: args.notify_on_external_wake,
+            claude_wake_mode: args.claude_wake_mode,
+            claude_permission_mode: args.claude_permission_mode,
+          });
+        }
+        return { router: cfg.router, projects: cfg.projects };
+      });
     }
   }
 }

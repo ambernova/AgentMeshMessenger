@@ -84,8 +84,17 @@ interface ProjectSummary {
   group: string | null;
   default_role: string | null;
   delivery_mode: string;
+  external_push_mode?: "passive" | "notify" | "wake" | null;
   allow_push: boolean;
   allow_spawn_conversation: boolean;
+}
+
+interface RouterExternalConfig {
+  external_push_mode: "passive" | "notify" | "wake";
+  notify_on_held: boolean;
+  notify_on_external_wake: boolean;
+  claude_wake_mode: "bg" | "print";
+  claude_permission_mode: string;
 }
 
 interface AuditEvent {
@@ -133,6 +142,7 @@ interface RetentionResult {
 interface SnapshotPayload {
   home_dir: string;
   mirror_enabled: boolean;
+  router?: RouterExternalConfig;
   retention: RetentionConfig;
   storage_stats: StorageStats;
   threads: ThreadSummary[];
@@ -1161,22 +1171,42 @@ function renderSessionsTab(): string {
   const routePolicies = state.snapshot?.route_policies ?? [];
   const projectOptions = getProjectOptions();
 
+  const routerCfg: RouterExternalConfig = state.snapshot?.router ?? {
+    external_push_mode: "passive",
+    notify_on_held: true,
+    notify_on_external_wake: true,
+    claude_wake_mode: "bg",
+    claude_permission_mode: "acceptEdits",
+  };
+
   const projCards = projects
     .map((p) => {
       const isPush = p.delivery_mode === "push";
+      const extMode = p.external_push_mode ?? "inherit";
       return `
-        <div class="proj-card">
-          <div>
-            <div style="font-weight:600">
-              ${esc(p.alias)}
-              ${p.group ? `<span class="badge">${esc(p.group)}</span>` : ""}
-              ${p.default_role ? `<span class="badge">role:${esc(p.default_role)}</span>` : ""}
+        <div class="proj-card" style="flex-direction:column;align-items:stretch;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div>
+              <div style="font-weight:600">
+                ${esc(p.alias)}
+                ${p.group ? `<span class="badge">${esc(p.group)}</span>` : ""}
+                ${p.default_role ? `<span class="badge">role:${esc(p.default_role)}</span>` : ""}
+              </div>
+              <div style="font-size:11px;color:var(--fg-2)">agy: <b>${esc(p.delivery_mode)}</b> &middot; external: <b>${esc(extMode)}</b></div>
             </div>
-            <div style="font-size:11px;color:var(--fg-2)">mode: <b>${esc(p.delivery_mode)}</b></div>
+            <button class="btn btn-sm ${isPush ? "btn-primary" : ""}" data-toggle-proj-mode="${esc(p.alias)}" data-next-mode="${isPush ? "passive" : "push"}">
+              ${isPush ? "Push ON" : "Passive"}
+            </button>
           </div>
-          <button class="btn btn-sm ${isPush ? "btn-primary" : ""}" data-toggle-proj-mode="${esc(p.alias)}" data-next-mode="${isPush ? "passive" : "push"}">
-            ${isPush ? "Push ON" : "Passive"}
-          </button>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--fg-2)">
+            <span>Claude / Codex:</span>
+            <select data-proj-ext-mode="${esc(p.alias)}" aria-label="External push mode for ${esc(p.alias)}" style="font-size:11px;padding:2px 6px">
+              <option value="inherit" ${extMode === "inherit" ? "selected" : ""}>Inherit (${esc(routerCfg.external_push_mode)})</option>
+              <option value="passive" ${extMode === "passive" ? "selected" : ""}>Passive (hook only)</option>
+              <option value="notify" ${extMode === "notify" ? "selected" : ""}>OS Notify</option>
+              <option value="wake" ${extMode === "wake" ? "selected" : ""}>Auto-Wake</option>
+            </select>
+          </div>
         </div>
       `;
     })
@@ -1277,6 +1307,41 @@ function renderSessionsTab(): string {
       <div>
         <h3 class="section-title">Project Delivery Modes</h3>
         <div class="card-grid">${projCards || `<div class="empty">No projects configured in config.json.</div>`}</div>
+      </div>
+      <div>
+        <h3 class="section-title">External Agent Wake &amp; OS Visibility (Claude Code / Codex / Cursor)</h3>
+        <div class="proj-card" style="flex-direction:column;align-items:stretch;gap:10px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <div>
+              <div style="font-weight:600">Default External Push Mode</div>
+              <div style="font-size:11px;color:var(--fg-2)">
+                <b>Auto-Wake</b> runs <code>codex queue --resume</code> / <code>claude --bg --resume</code> when idle; <b>OS Notify</b> alerts without auto-running.
+              </div>
+            </div>
+            <div style="display:flex;gap:4px">
+              <button class="btn btn-sm ${routerCfg.external_push_mode === "passive" ? "btn-primary" : ""}" data-global-ext-mode="passive">Passive</button>
+              <button class="btn btn-sm ${routerCfg.external_push_mode === "notify" ? "btn-primary" : ""}" data-global-ext-mode="notify">OS Notify</button>
+              <button class="btn btn-sm ${routerCfg.external_push_mode === "wake" ? "btn-primary" : ""}" data-global-ext-mode="wake">Auto-Wake</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;flex-wrap:wrap;gap:14px;font-size:12px">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="chk-notify-held" ${routerCfg.notify_on_held ? "checked" : ""} />
+              <span>OS Alert on Owner Gates (<code>NEEDS-OWNER</code> / <code>max_hops</code> / <code>ask</code>)</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="chk-notify-wake" ${routerCfg.notify_on_external_wake ? "checked" : ""} />
+              <span>OS Alert when External Session Wakes</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px">
+              <span>Claude Wake:</span>
+              <select id="sel-claude-wake-mode" style="font-size:11.5px;padding:2px 6px">
+                <option value="bg" ${routerCfg.claude_wake_mode === "bg" ? "selected" : ""}>Background (--bg --resume)</option>
+                <option value="print" ${routerCfg.claude_wake_mode === "print" ? "selected" : ""}>Headless (-p --resume)</option>
+              </select>
+            </label>
+          </div>
+        </div>
       </div>
       <div>
         <h3 class="section-title">Route Governance Policies (allow / ask / deny)</h3>
@@ -1952,6 +2017,83 @@ function bindEvents(): void {
         void handleToggleProjectMode(alias, nextMode);
       }
     });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-global-ext-mode]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const mode = el.dataset.globalExtMode as "passive" | "notify" | "wake";
+      if (!mode) return;
+      void (async () => {
+        try {
+          await callAppTool("app_set_external_push_config", {
+            external_push_mode: mode,
+          });
+          showToast(`External push mode set to ${mode}.`);
+          await refreshAll(true);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      })();
+    });
+  });
+
+  document.querySelectorAll<HTMLSelectElement>("[data-proj-ext-mode]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const alias = el.dataset.projExtMode;
+      const mode = el.value as "inherit" | "passive" | "notify" | "wake";
+      if (!alias) return;
+      void (async () => {
+        try {
+          await callAppTool("app_set_external_push_config", {
+            project_alias: alias,
+            external_push_mode: mode,
+          });
+          showToast(`Project '${alias}' external push set to ${mode}.`);
+          await refreshAll(true);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      })();
+    });
+  });
+
+  document.getElementById("chk-notify-held")?.addEventListener("change", (ev) => {
+    const checked = (ev.target as HTMLInputElement).checked;
+    void (async () => {
+      try {
+        await callAppTool("app_set_external_push_config", { notify_on_held: checked });
+        showToast(`Owner-gate OS alerts ${checked ? "enabled" : "disabled"}.`);
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+
+  document.getElementById("chk-notify-wake")?.addEventListener("change", (ev) => {
+    const checked = (ev.target as HTMLInputElement).checked;
+    void (async () => {
+      try {
+        await callAppTool("app_set_external_push_config", { notify_on_external_wake: checked });
+        showToast(`External wake OS alerts ${checked ? "enabled" : "disabled"}.`);
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+
+  document.getElementById("sel-claude-wake-mode")?.addEventListener("change", (ev) => {
+    const mode = (ev.target as HTMLSelectElement).value as "bg" | "print";
+    void (async () => {
+      try {
+        await callAppTool("app_set_external_push_config", { claude_wake_mode: mode });
+        showToast(`Claude wake strategy set to ${mode}.`);
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
   });
 
   document.querySelectorAll<HTMLElement>("[data-set-route-action]").forEach((el) => {

@@ -207,6 +207,18 @@ const MIGRATIONS: Migration[] = [
       INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
     `,
   },
+  {
+    version: 7,
+    name: "notification_receipts",
+    sql: `
+      CREATE TABLE IF NOT EXISTS notification_receipts (
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('held_owner', 'external_notify')),
+        notified_at TEXT NOT NULL,
+        PRIMARY KEY (message_id, kind)
+      );
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

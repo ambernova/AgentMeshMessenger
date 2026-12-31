@@ -165,6 +165,7 @@ agent-mesh-messenger archive THR-xxxxxxxx        # Archive completed thread
 agent-mesh-messenger maintain [--dry-run]        # Run Archive -> Purge retention & WAL reclaim
 agent-mesh-messenger stats [--today|--week|--month|--all] [--export csv|json]
 agent-mesh-messenger ui [--port 4789]            # Launch loopback web UI (Inbox + Analytics)
+agent-mesh-messenger external-push <passive|notify|wake> [--project <alias>] [--notify-held on|off]
 agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp>
 ```
 
@@ -191,7 +192,7 @@ agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp>
 │   ├── THREAT_MODEL.md        # Trust boundaries, threat matrix & security mitigations
 │   └── screenshots/           # Synthetic demo screenshots (Inbox, Analytics, Sessions)
 ├── scripts/build.mjs          # esbuild bundler + tri-platform plugin & marketplace assembler
-└── tests/                     # 38 automated tests across 12 suites
+└── tests/                     # 42 automated tests across 13 suites
 ```
 
 ## License
