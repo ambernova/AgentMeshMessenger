@@ -676,53 +676,120 @@ export class MessageBus {
   }
 
   /**
-   * Archives stale/dead external sessions so closed MCP bridges, deleted git worktrees,
-   * and historical NOT_FOUND external rows do not clutter the Sessions UI.
+   * Archives stale/dead external sessions (synthetic MCP bridges, short-lived orphan
+   * sub-turn helper sessions, deleted git worktrees, and NOT_FOUND rows) and reconciles
+   * worktree project aliases back to their parent repository alias.
    */
   cleanupStaleExternalSessions(options?: {
     syntheticMaxAgeMinutes?: number;
     missingCwdMinAgeMinutes?: number;
+    orphanMinAgeMinutes?: number;
   }): {
     archived_synthetic: number;
     archived_not_found: number;
     archived_missing_cwd: number;
+    archived_orphans: number;
+    reconciled_aliases: number;
   } {
-    const synthMaxAgeMs = (options?.syntheticMaxAgeMinutes ?? 15) * 60_000;
+    const synthMaxAgeMs = (options?.syntheticMaxAgeMinutes ?? 5) * 60_000;
     const missingCwdMinAgeMs = (options?.missingCwdMinAgeMinutes ?? 5) * 60_000;
+    const orphanMinAgeMs = (options?.orphanMinAgeMinutes ?? 2) * 60_000;
     const nowMs = Date.now();
     const syntheticRe = /^(claude-code|codex|cursor|mcp)-[0-9a-f]{8}$/i;
+    const config = this.getConfig();
 
     let archived_synthetic = 0;
     let archived_not_found = 0;
     let archived_missing_cwd = 0;
+    let archived_orphans = 0;
+    let reconciled_aliases = 0;
 
     const rows = this.db
       .prepare(
-        `SELECT conversation_id, client_type, cwd, live_run_state, last_seen_at
-         FROM sessions
-         WHERE is_archived = 0 AND is_subagent = 0 AND client_type != 'antigravity'`,
+        `SELECT s.conversation_id, s.project_alias, s.client_type, s.workspace_paths_json,
+                s.cwd, s.live_run_state, s.started_at, s.last_seen_at,
+                (SELECT COUNT(*) FROM messages m WHERE m.from_conversation_id = s.conversation_id) AS sent_count,
+                (SELECT COUNT(*) FROM deliveries d WHERE d.target_conversation_id = s.conversation_id) AS targeted_count
+         FROM sessions s
+         WHERE s.is_archived = 0 AND s.is_subagent = 0`,
       )
       .all() as Array<{
       conversation_id: string;
+      project_alias: string;
       client_type: string;
+      workspace_paths_json: string;
       cwd: string;
       live_run_state: string | null;
+      started_at: string;
       last_seen_at: string;
+      sent_count: number;
+      targeted_count: number;
     }>;
 
-    const toArchive: string[] = [];
+    // Count active peers per (client_type, cwd) to detect ephemeral orphan helper sessions
+    const peerCounts = new Map<string, number>();
     for (const r of rows) {
-      const ageMs = nowMs - (Date.parse(r.last_seen_at) || 0);
+      if (r.client_type !== "antigravity" && r.cwd) {
+        const key = `${r.client_type}::${r.cwd}`;
+        peerCounts.set(key, (peerCounts.get(key) ?? 0) + 1);
+      }
+    }
+
+    const toArchive: string[] = [];
+    const aliasFixes: Array<{ id: string; alias: string }> = [];
+
+    for (const r of rows) {
+      // Reconcile git worktree project aliases to their parent repo alias
+      if (r.cwd) {
+        let wsPaths: string[] = [];
+        try {
+          wsPaths = JSON.parse(r.workspace_paths_json) as string[];
+        } catch {
+          wsPaths = [];
+        }
+        const canonical = resolveProjectAlias(wsPaths, r.cwd, config);
+        if (canonical && canonical !== r.project_alias) {
+          aliasFixes.push({ id: r.conversation_id, alias: canonical });
+          reconciled_aliases++;
+        }
+      }
+
       if (r.live_run_state === "NOT_FOUND") {
         toArchive.push(r.conversation_id);
         archived_not_found++;
         continue;
       }
+
+      if (r.client_type === "antigravity") {
+        continue;
+      }
+
+      const lastMs = Date.parse(r.last_seen_at) || 0;
+      const startMs = Date.parse(r.started_at) || lastMs;
+      const ageMs = nowMs - lastMs;
+      const lifetimeMs = Math.max(0, lastMs - startMs);
+
       if (syntheticRe.test(r.conversation_id) && ageMs >= synthMaxAgeMs) {
         toArchive.push(r.conversation_id);
         archived_synthetic++;
         continue;
       }
+
+      // Ephemeral helper / sub-turn Claude/Codex invocations that lived <5s, sent 0 messages,
+      // and never closed cleanly (stuck RUNNING/null or duplicated an active session in same cwd)
+      const hasPeers = (peerCounts.get(`${r.client_type}::${r.cwd}`) ?? 0) > 1;
+      if (
+        lifetimeMs < 5_000 &&
+        ageMs >= orphanMinAgeMs &&
+        r.sent_count === 0 &&
+        r.targeted_count === 0 &&
+        (r.live_run_state !== "RUN_STATE_IDLE" || hasPeers)
+      ) {
+        toArchive.push(r.conversation_id);
+        archived_orphans++;
+        continue;
+      }
+
       if (r.cwd && ageMs >= missingCwdMinAgeMs && !existsSync(r.cwd)) {
         toArchive.push(r.conversation_id);
         archived_missing_cwd++;
@@ -730,18 +797,34 @@ export class MessageBus {
       }
     }
 
-    if (toArchive.length > 0) {
+    if (toArchive.length > 0 || aliasFixes.length > 0) {
       withImmediateTransaction(this.db, () => {
-        const stmt = this.db.prepare(
-          "UPDATE sessions SET is_archived = 1, accept_incoming = 0 WHERE conversation_id = ?",
-        );
-        for (const id of toArchive) {
-          stmt.run(id);
+        if (aliasFixes.length > 0) {
+          const aliasStmt = this.db.prepare(
+            "UPDATE sessions SET project_alias = ? WHERE conversation_id = ?",
+          );
+          for (const fix of aliasFixes) {
+            aliasStmt.run(fix.alias, fix.id);
+          }
+        }
+        if (toArchive.length > 0) {
+          const archiveStmt = this.db.prepare(
+            "UPDATE sessions SET is_archived = 1, accept_incoming = 0 WHERE conversation_id = ?",
+          );
+          for (const id of toArchive) {
+            archiveStmt.run(id);
+          }
         }
       });
     }
 
-    return { archived_synthetic, archived_not_found, archived_missing_cwd };
+    return {
+      archived_synthetic,
+      archived_not_found,
+      archived_missing_cwd,
+      archived_orphans,
+      reconciled_aliases,
+    };
   }
 
   markIdentityInjected(conversationId: string): void {

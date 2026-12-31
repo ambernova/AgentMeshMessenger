@@ -173,7 +173,8 @@ export class PushRouterEngine {
       result.external_cleaned =
         extClean.archived_synthetic +
         extClean.archived_not_found +
-        extClean.archived_missing_cwd;
+        extClean.archived_missing_cwd +
+        extClean.archived_orphans;
 
       if (!this.client.getConversationMetadata) {
         return result;
@@ -192,15 +193,16 @@ export class PushRouterEngine {
           continue;
         }
         const isSubagent = Boolean(meta.parentConversationId);
+        const isArchived = Boolean(meta.archived || meta.runState === "NOT_FOUND");
         bus.updateSessionRuntimeMetadata(s.conversation_id, {
           title: meta.title,
           live_run_state: meta.runState,
           is_subagent: isSubagent,
           parent_conversation_id: meta.parentConversationId,
-          is_archived: meta.archived,
+          is_archived: isArchived,
         });
         if (isSubagent) result.subagents_hidden++;
-        if (meta.archived) result.archived_hidden++;
+        if (isArchived) result.archived_hidden++;
       }
     } finally {
       bus.close();

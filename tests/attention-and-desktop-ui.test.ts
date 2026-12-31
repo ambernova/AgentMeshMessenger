@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createStandaloneUiHandler } from "../src/cli/ui-server.js";
+import { DEFAULT_CONFIG, resolveProjectAlias } from "../src/core/config.js";
 import { MessageBus } from "../src/core/bus.js";
 import type { AntigravityRuntimeClient } from "../src/router/client.js";
 import { PushRouterEngine } from "../src/router/engine.js";
@@ -395,6 +396,69 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       assert.equal(queued.msg_id, "MSG-0099");
       assert.equal(queued.category, "OWNER_APPROVAL");
       assert.equal(queued.sound, true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves git worktrees (.claude/worktrees and external .git pointer) to parent repo alias and cleans orphan helper sessions", () => {
+    const home = makeTempHome();
+    try {
+      // 1. Embedded .claude/worktrees/<name> resolves to parent repo basename
+      const embeddedWt = join(home, "MyApp", ".claude", "worktrees", "feature-auth-123");
+      assert.equal(resolveProjectAlias([embeddedWt], embeddedWt, DEFAULT_CONFIG), "myapp");
+
+      // 2. External git worktree with `.git` file pointing to parent repo resolves to parent repo
+      const extWt = join(home, "worktrees", "codex-branch-xyz");
+      mkdirSync(extWt, { recursive: true });
+      writeFileSync(
+        join(extWt, ".git"),
+        `gitdir: ${join(home, "MyApp", ".git", "worktrees", "codex-branch-xyz")}\n`,
+      );
+      assert.equal(resolveProjectAlias([extWt], extWt, DEFAULT_CONFIG), "myapp");
+
+      // 3. Orphan <5s helper session gets cleaned while long-lived session survives
+      const bus = new MessageBus(home);
+      const longLived = bus.registerOrTouchSession({
+        conversation_id: "claude-11111111-1111-1111-1111-111111111111",
+        workspace_paths: [extWt],
+        cwd: extWt,
+        client_type: "claude-code",
+        live_run_state: "RUN_STATE_RUNNING",
+      });
+      assert.equal(longLived.project_alias, "myapp");
+
+      bus.registerOrTouchSession({
+        conversation_id: "claude-22222222-2222-2222-2222-222222222222",
+        workspace_paths: [extWt],
+        cwd: extWt,
+        client_type: "claude-code",
+        live_run_state: "RUN_STATE_RUNNING",
+      });
+
+      // Make longLived started 1h ago (active) and orphan started+last_seen 5m ago (200ms lifetime)
+      const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+      const fiveMinAgoStart = new Date(Date.now() - 300_200).toISOString();
+      const fiveMinAgoEnd = new Date(Date.now() - 300_000).toISOString();
+      const rawDb = (
+        bus as unknown as {
+          db: { prepare: (sql: string) => { run: (...a: unknown[]) => void } };
+        }
+      ).db;
+      rawDb
+        .prepare("UPDATE sessions SET started_at = ? WHERE conversation_id = ?")
+        .run(oneHourAgo, "claude-11111111-1111-1111-1111-111111111111");
+      rawDb
+        .prepare("UPDATE sessions SET started_at = ?, last_seen_at = ? WHERE conversation_id = ?")
+        .run(fiveMinAgoStart, fiveMinAgoEnd, "claude-22222222-2222-2222-2222-222222222222");
+
+      const cleaned = bus.cleanupStaleExternalSessions({ orphanMinAgeMinutes: 2 });
+      assert.equal(cleaned.archived_orphans, 1);
+      assert.deepEqual(
+        bus.listSessions().map((s) => s.conversation_id),
+        ["claude-11111111-1111-1111-1111-111111111111"],
+      );
+      bus.close();
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

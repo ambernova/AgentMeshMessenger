@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { basename, posix, resolve, win32 } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, join, posix, resolve, win32 } from "node:path";
 import { expandTilde } from "./paths.js";
 import type {
   AppConfig,
@@ -265,6 +265,49 @@ function crossPlatformBasename(p: string): string {
   return p.includes("/") ? posix.basename(p) : basename(p);
 }
 
+/**
+ * If `dirPath` is a git worktree (e.g. `<repo>/.claude/worktrees/<branch>`,
+ * `<repo>/.codex/worktrees/<branch>`, or an external `git worktree add` directory
+ * whose `.git` file points to `<repo>/.git/worktrees/<name>`), return `<repo>`.
+ */
+export function resolveWorktreeMainRepo(dirPath: string): string | null {
+  const normalized = normalizePath(dirPath);
+  // 1. Embedded .claude/worktrees/<name> or .codex/worktrees/<name>
+  const embeddedMatch = normalized.match(
+    /^(.+?)[\\/]\.(?:claude|codex)[\\/]worktrees[\\/][^\\/]+(?:[\\/].*)?$/i,
+  );
+  if (embeddedMatch?.[1]) {
+    return normalizePath(embeddedMatch[1]);
+  }
+
+  // 2. Standard git worktree: `.git` is a file containing `gitdir: <repo>/.git/worktrees/<name>`
+  try {
+    const gitMarker = join(normalized, ".git");
+    if (existsSync(gitMarker) && statSync(gitMarker).isFile()) {
+      const text = readFileSync(gitMarker, "utf8");
+      const gitdirMatch = text.match(/^gitdir:\s*(.+)$/im);
+      if (gitdirMatch?.[1]) {
+        const rawGitDir = gitdirMatch[1].trim();
+        const absGitDir = normalizePath(
+          rawGitDir.startsWith("/") || isWindowsStylePath(rawGitDir)
+            ? rawGitDir
+            : resolve(normalized, rawGitDir),
+        );
+        const mainMatch = absGitDir.match(
+          /^(.+?)[\\/]\.git[\\/]worktrees[\\/][^\\/]+[\\/]?$/i,
+        );
+        if (mainMatch?.[1]) {
+          return normalizePath(mainMatch[1]);
+        }
+      }
+    }
+  } catch {
+    // Best-effort filesystem check; never fail alias resolution
+  }
+
+  return null;
+}
+
 export function slugifyAlias(name: string): string {
   const slug = name
     .trim()
@@ -276,22 +319,32 @@ export function slugifyAlias(name: string): string {
 
 /**
  * Resolve a canonical project alias from workspacePaths and cwd using
- * longest-prefix matching against config.projects, falling back to basename.
+ * longest-prefix matching against config.projects (including git worktree
+ * parent repositories), falling back to the main repo's basename.
  */
 export function resolveProjectAlias(
   workspacePaths: string[],
   cwd: string | undefined,
   config: AppConfig,
 ): string {
-  const candidates = [
+  const rawCandidates = [
     ...workspacePaths.filter((p) => typeof p === "string" && p.trim().length > 0),
     ...(cwd && cwd.trim().length > 0 ? [cwd] : []),
   ].map((p) => normalizePath(p));
 
+  const expandedCandidates: string[] = [];
+  for (const c of rawCandidates) {
+    expandedCandidates.push(c);
+    const mainRepo = resolveWorktreeMainRepo(c);
+    if (mainRepo && mainRepo !== c) {
+      expandedCandidates.push(mainRepo);
+    }
+  }
+
   let bestAlias: string | null = null;
   let bestPrefixLen = -1;
 
-  for (const candidate of candidates) {
+  for (const candidate of expandedCandidates) {
     for (const [alias, proj] of Object.entries(config.projects)) {
       for (const prefix of proj.paths) {
         if (isPathWithinPrefix(candidate, prefix)) {
@@ -308,11 +361,12 @@ export function resolveProjectAlias(
     return bestAlias;
   }
 
-  const primary = candidates[0];
+  const primary = rawCandidates[0];
   if (!primary) {
     return "unknown";
   }
-  return slugifyAlias(crossPlatformBasename(primary));
+  const canonicalPrimary = resolveWorktreeMainRepo(primary) ?? primary;
+  return slugifyAlias(crossPlatformBasename(canonicalPrimary));
 }
 
 export function resolveExternalPushMode(
