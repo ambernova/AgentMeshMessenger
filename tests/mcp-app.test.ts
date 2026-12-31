@@ -90,10 +90,11 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
 
       // Verify all app_* tools strictly have visibility: ["app"]
       const appTools = tools.filter((t) => t.name.startsWith("app_"));
-      assert.equal(appTools.length, 18);
+      assert.equal(appTools.length, 19);
       assert.ok(appTools.some((t) => t.name === "app_search_messages"));
       assert.ok(appTools.some((t) => t.name === "app_set_external_push_config"));
       assert.ok(appTools.some((t) => t.name === "app_update_bus_config"));
+      assert.ok(appTools.some((t) => t.name === "app_close_thread_silently"));
       for (const t of appTools) {
         assert.deepEqual(
           (t._meta?.ui as { visibility?: string[] })?.visibility,
@@ -185,9 +186,34 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
       assert.equal(composeRes.isError, undefined);
       const composed = JSON.parse(
         (composeRes.content as Array<{ text: string }>)[0]!.text,
-      ) as { id: string; delivery_state: string; effective_mode: string };
+      ) as { id: string; thread_id: string; delivery_state: string; effective_mode: string };
       assert.equal(composed.delivery_state, "pending");
       assert.equal(composed.effective_mode, "push");
+
+      // 6b. Close thread silently -> settles pending delivery & appends pre-acked CLOSED record (zero unread for target)
+      const silentCloseRes = await client.callTool({
+        name: "app_close_thread_silently",
+        arguments: { thread_id: composed.thread_id },
+      });
+      assert.equal(silentCloseRes.isError, undefined);
+      const silentClosed = JSON.parse(
+        (silentCloseRes.content as Array<{ text: string }>)[0]!.text,
+      ) as { message_id: string; settled_pending_count: number; thread: { hop_count: number } };
+      assert.equal(silentClosed.settled_pending_count, 1);
+      assert.equal(silentClosed.thread.hop_count, 0);
+
+      const repoBInboxAfterClose = await client.callTool({
+        name: "bus_inbox",
+        arguments: { conversation_id: "conv-b", unread_only: true },
+      });
+      const inboxPayload = JSON.parse(
+        (repoBInboxAfterClose.content as Array<{ text: string }>)[0]!.text,
+      ) as { messages: Array<{ message: { thread_id: string } }> };
+      assert.equal(
+        inboxPayload.messages.some((m) => m.message.thread_id === composed.thread_id),
+        false,
+        "Silently closed thread must not leave any unread/notifiable messages for target agent",
+      );
 
       // 7. Toggle project delivery mode & session incoming flag
       const modeRes = await client.callTool({

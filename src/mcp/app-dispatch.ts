@@ -82,6 +82,11 @@ const APP_TOOL_SCHEMAS = {
     thread_id: z.string().min(1),
     archived: z.boolean(),
   }),
+  app_close_thread_silently: z.object({
+    thread_id: z.string().min(1),
+    note: z.string().max(500).optional(),
+    archive: z.boolean().optional().default(false),
+  }),
   app_update_retention_config: z.object({
     archive_after_days: z.number().int().min(0).max(3650).optional(),
     purge_after_days: z.number().int().min(0).max(3650).optional(),
@@ -353,6 +358,22 @@ export async function executeAppTool(
           : bus.unarchiveThread(args.thread_id, "owner-ui"),
       );
       return { thread };
+    }
+
+    case "app_close_thread_silently": {
+      const args = APP_TOOL_SCHEMAS.app_close_thread_silently.parse(parsedObj);
+      const res = withBus((bus) =>
+        bus.closeThreadSilently(args.thread_id, {
+          closed_by: "owner-ui",
+          note: args.note,
+          archive: args.archive,
+        }),
+      );
+      return {
+        thread: res.thread,
+        message_id: res.message.message.id,
+        settled_pending_count: res.settled_pending_count,
+      };
     }
 
     case "app_update_retention_config": {

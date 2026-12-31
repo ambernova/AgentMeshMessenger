@@ -3339,6 +3339,150 @@ export class MessageBus {
     return updated;
   }
 
+  /**
+   * Silently closes a thread as the human owner without waking or notifying any agent:
+   * - Settles any remaining pending/dispatched deliveries on the thread as acked
+   * - Appends an immutable `status: "CLOSED"` owner closure record pre-marked `acked`
+   *   so neither Push Router nor lifecycle hooks ever deliver or inject it
+   * - Optionally archives the thread out of the active Inbox
+   */
+  closeThreadSilently(
+    threadId: string,
+    options?: { closed_by?: string; note?: string; archive?: boolean },
+  ): {
+    thread: ThreadRecord;
+    message: MessageWithDelivery;
+    settled_pending_count: number;
+  } {
+    const closedBy = options?.closed_by?.trim() || "owner-ui";
+    const note =
+      options?.note?.trim() ||
+      "Thread closed silently by owner (no agent notification).";
+    const archive = Boolean(options?.archive);
+    const now = new Date().toISOString();
+
+    const result = withImmediateTransaction(this.db, () => {
+      const thread = this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as unknown as ThreadRecord | undefined;
+      if (!thread) {
+        throw new BusError("THREAD_NOT_FOUND", `Thread '${threadId}' not found.`);
+      }
+
+      const heldRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS c
+           FROM messages m
+           JOIN deliveries d ON d.message_id = m.id
+           WHERE m.thread_id = ? AND d.state = 'held_owner'`,
+        )
+        .get(threadId) as { c: number };
+      if (heldRow.c > 0) {
+        throw new BusError(
+          "THREAD_HAS_HELD_MESSAGES",
+          `Thread '${threadId}' has ${heldRow.c} held message(s); approve or dismiss them before closing.`,
+        );
+      }
+
+      // Settle any pending/dispatched deliveries on this thread so Push Router & hooks stay silent
+      const settled = this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'acked',
+               next_attempt_at = NULL,
+               acked_at = COALESCE(acked_at, ?),
+               acked_by_conversation_id = COALESCE(acked_by_conversation_id, ?),
+               ack_note = COALESCE(ack_note, 'Thread closed silently by owner'),
+               updated_at = ?
+           WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?)
+             AND state IN ('pending', 'dispatched')`,
+        )
+        .run(now, closedBy, now, threadId);
+      const settledPendingCount = Number(settled.changes ?? 0);
+
+      const latestRow = this.db
+        .prepare(
+          `SELECT id, from_project, to_project, topic
+           FROM messages
+           WHERE thread_id = ?
+           ORDER BY seq DESC
+           LIMIT 1`,
+        )
+        .get(threadId) as
+        | { id: string; from_project: string; to_project: string; topic: string }
+        | undefined;
+
+      const toProject =
+        latestRow && latestRow.from_project !== "owner"
+          ? latestRow.from_project
+          : latestRow?.to_project || thread.created_by_project || "owner";
+      const topic = latestRow?.topic || thread.topic;
+      const refId = latestRow?.id ?? null;
+
+      const nextSeqRow = this.db
+        .prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages")
+        .get() as { next_seq: number };
+      const seq = nextSeqRow.next_seq;
+      const msgId = `MSG-${String(seq).padStart(4, "0")}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO messages (
+            seq, id, thread_id, ref_id, from_project, from_conversation_id,
+            to_project, to_conversation_id, to_role, topic, status, body, hop_count, created_at
+          ) VALUES (?, ?, ?, ?, 'owner', ?, ?, NULL, NULL, ?, 'CLOSED', ?, 0, ?)`,
+        )
+        .run(seq, msgId, threadId, refId, closedBy, toProject, topic, note, now);
+
+      const deliveryId = `DLV-${randomUUID().slice(0, 8)}`;
+      const idempotencyKey = `${msgId}:${toProject}:silent-close`;
+      this.db
+        .prepare(
+          `INSERT INTO deliveries (
+            id, message_id, to_project, target_conversation_id, to_role,
+            requested_mode, effective_mode, state, hold_reason, idempotency_key,
+            attempts, next_attempt_at, deliver_after, notify_on_ack, cancelled_at,
+            dispatched_at, acked_at, acked_by_conversation_id,
+            ack_note, approved_at, approved_by, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, NULL, NULL, 'passive', 'passive', 'acked', NULL, ?, 0, NULL, NULL, 0, NULL, NULL, ?, ?, 'silent-owner-close', NULL, NULL, NULL, ?, ?)`,
+        )
+        .run(deliveryId, msgId, toProject, idempotencyKey, now, closedBy, now, now);
+
+      this.db
+        .prepare(
+          `UPDATE threads
+           SET hop_count = 0,
+               archived_at = CASE WHEN ? = 1 THEN COALESCE(archived_at, ?) ELSE archived_at END,
+               updated_at = ?
+           WHERE thread_id = ?`,
+        )
+        .run(archive ? 1 : 0, now, now, threadId);
+
+      const updatedThread = this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as unknown as ThreadRecord;
+      const insertedMsg = this.db
+        .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
+        .get(msgId) as unknown as JoinedMessageRow;
+
+      return {
+        thread: updatedThread,
+        message: mapJoinedRow(insertedMsg),
+        settled_pending_count: settledPendingCount,
+      };
+    });
+
+    this.audit.log("thread_closed_silently", {
+      thread_id: threadId,
+      message_id: result.message.message.id,
+      closed_by: closedBy,
+      archived: archive,
+      settled_pending_count: result.settled_pending_count,
+    });
+
+    return result;
+  }
+
   getStorageStats(): StorageStats {
     const safeSize = (p: string): number => {
       try {

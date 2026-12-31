@@ -246,6 +246,7 @@ const state = {
   approvalThreadLoading: false,
   expandedApprovalHops: new Set<string>(),
   pendingScrollToHeldApproval: false,
+  pendingScrollInboxTop: false,
   snapshot: null as SnapshotPayload | null,
   threadDetail: null as ThreadDetailPayload | null,
   analyticsReport: null as AnalyticsReport | null,
@@ -723,6 +724,7 @@ async function refreshAll(silent = false): Promise<void> {
 
 async function selectThread(threadId: string): Promise<void> {
   state.selectedThreadId = threadId;
+  state.pendingScrollInboxTop = true;
   render();
   try {
     state.threadDetail = await callAppTool<ThreadDetailPayload>("app_read_thread", {
@@ -945,6 +947,21 @@ async function handleArchiveThread(threadId: string, archived: boolean): Promise
   try {
     await callAppTool("app_archive_thread", { thread_id: threadId, archived });
     showToast(archived ? `Archived ${threadId}.` : `Restored ${threadId} to active inbox.`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleCloseThreadSilently(threadId: string): Promise<void> {
+  try {
+    const res = await callAppTool<{ message_id: string; settled_pending_count: number }>(
+      "app_close_thread_silently",
+      { thread_id: threadId },
+    );
+    showToast(
+      `Closed ${threadId} silently via ${res.message_id} (no agent notified).`,
+    );
     await refreshAll(true);
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true);
@@ -1228,7 +1245,8 @@ function renderInboxTab(): string {
         ? latestMsg.from_project
         : latestMsg?.to_project ?? projects[0] ?? "";
 
-    const msgCards = td.messages
+    const msgCards = [...td.messages]
+      .reverse()
       .map((item) => {
         const m = item.message;
         const d = item.delivery;
@@ -1288,12 +1306,17 @@ function renderInboxTab(): string {
       <div class="detail-header">
         <div>
           <div class="detail-title">${esc(td.thread.topic)}</div>
-          <div class="detail-sub">${esc(td.thread.thread_id)} &middot; hops ${td.thread.hop_count}/${td.thread.max_hops} &middot; ${td.messages.length} message(s)</div>
+          <div class="detail-sub">${esc(td.thread.thread_id)} &middot; hops ${td.thread.hop_count}/${td.thread.max_hops} &middot; ${td.messages.length} message(s) &middot; latest first</div>
         </div>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
           ${
             state.canUpdateContext
               ? `<button class="btn btn-sm" id="btn-attach-thread">Attach to Chat</button>`
+              : ""
+          }
+          ${
+            latestMsg?.status !== "CLOSED"
+              ? `<button class="btn btn-sm" data-close-thread-silent="${esc(td.thread.thread_id)}" title="Mark CLOSED and settle pending deliveries without notifying or waking any agent">Close Silently</button>`
               : ""
           }
           ${
@@ -2422,7 +2445,14 @@ function render(): void {
   const nextThreadList = root.querySelector<HTMLElement>(".thread-list");
   if (nextThreadList) nextThreadList.scrollTop = savedThreadScroll;
   const nextMessagesScroll = root.querySelector<HTMLElement>(".messages-scroll");
-  if (nextMessagesScroll) nextMessagesScroll.scrollTop = savedMessagesScroll;
+  if (nextMessagesScroll) {
+    if (state.pendingScrollInboxTop && state.tab === "inbox") {
+      state.pendingScrollInboxTop = false;
+      nextMessagesScroll.scrollTop = 0;
+    } else {
+      nextMessagesScroll.scrollTop = savedMessagesScroll;
+    }
+  }
   const nextSectionScroll = root.querySelector<HTMLElement>(".section-scroll");
   if (nextSectionScroll) nextSectionScroll.scrollTop = savedSectionScroll;
 
@@ -2779,6 +2809,13 @@ function bindEvents(): void {
       const tid = el.dataset.archiveThread;
       const next = el.dataset.archiveNext === "true";
       if (tid) void handleArchiveThread(tid, next);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-close-thread-silent]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tid = el.dataset.closeThreadSilent;
+      if (tid) void handleCloseThreadSilently(tid);
     });
   });
 

@@ -1001,6 +1001,39 @@ export function createMessengerMcpServer(
   );
 
   server.registerTool(
+    "app_close_thread_silently",
+    {
+      title: "Close Thread Silently (Owner)",
+      description:
+        "App-only: Append an immutable pre-acked CLOSED record and settle any pending deliveries on the thread without notifying or waking any agent.",
+      inputSchema: {
+        thread_id: z.string().min(1),
+        note: z.string().max(500).optional(),
+        archive: z.boolean().optional().default(false),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = withBus((bus) =>
+          bus.closeThreadSilently(args.thread_id, {
+            closed_by: "owner-ui",
+            note: args.note,
+            archive: args.archive,
+          }),
+        );
+        return formatSuccess({
+          thread: res.thread,
+          message_id: res.message.message.id,
+          settled_pending_count: res.settled_pending_count,
+        });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "app_update_retention_config",
     {
       title: "Update Retention Policy (Owner)",

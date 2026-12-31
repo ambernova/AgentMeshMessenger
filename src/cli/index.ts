@@ -90,6 +90,8 @@ Commands:
                                       Full-text search (SQLite FTS5) across active & archived messages
   read <MSG-ID | THR-ID> [--compact]  Read thread history (owner view; --compact summarizes earlier hops)
   approve <MSG-ID> [--by <name>]      Approve a held_owner message & reset thread hop_count
+  close <THR-ID> [--note <text>] [--archive]
+                                      Close a thread silently (marks CLOSED & acked, sends no agent alert)
   archive <THR-ID>                    Archive a completed thread out of active inbox
   unarchive <THR-ID>                  Restore an archived thread back to active inbox
   maintain [--dry-run] [--archive-days <N>] [--purge-days <N>]
@@ -1058,6 +1060,40 @@ async function main(): Promise<void> {
             );
             console.log(
               `  Delivery state: ${result.delivery.state} | Thread ${result.thread.thread_id} hop_count reset to ${result.thread.hop_count}`,
+            );
+          }
+          break;
+        }
+
+        case "close": {
+          const threadId = positionals[0];
+          if (!threadId) {
+            throw new BusError(
+              "INVALID_INPUT",
+              "Usage: agent-mesh-messenger close <THR-ID> [--note <text>] [--archive]",
+            );
+          }
+          const res = bus.closeThreadSilently(threadId, {
+            closed_by: "owner-cli",
+            note: getStringFlag(flags, "note"),
+            archive: Boolean(flags.archive),
+          });
+          if (asJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  thread_id: res.thread.thread_id,
+                  message_id: res.message.message.id,
+                  archived_at: res.thread.archived_at,
+                  settled_pending_count: res.settled_pending_count,
+                },
+                null,
+                2,
+              ),
+            );
+          } else {
+            console.log(
+              `Closed thread ${res.thread.thread_id} silently via ${res.message.message.id} (no agent notified; settled ${res.settled_pending_count} pending delivery/deliveries).`,
             );
           }
           break;
