@@ -216,6 +216,11 @@ const state = {
   searchLoading: false,
   searchResponse: null as SearchMessagesPayload | null,
   selectedThreadId: null as string | null,
+  selectedApprovalMsgId: null as string | null,
+  approvalThreadDetail: null as ThreadDetailPayload | null,
+  approvalThreadLoading: false,
+  expandedApprovalHops: new Set<string>(),
+  pendingScrollToHeldApproval: false,
   snapshot: null as SnapshotPayload | null,
   threadDetail: null as ThreadDetailPayload | null,
   analyticsReport: null as AnalyticsReport | null,
@@ -531,6 +536,39 @@ async function refreshAll(silent = false): Promise<void> {
       state.threadDetail = null;
     }
 
+    const visibleHeld = getFilteredHeldMessages();
+    const prevApprovalId = state.selectedApprovalMsgId;
+    if (
+      !state.selectedApprovalMsgId ||
+      !visibleHeld.some((h) => h.message.id === state.selectedApprovalMsgId)
+    ) {
+      state.selectedApprovalMsgId = visibleHeld[0]?.message.id ?? null;
+      if (state.selectedApprovalMsgId !== prevApprovalId) {
+        state.expandedApprovalHops.clear();
+        state.pendingScrollToHeldApproval = Boolean(state.selectedApprovalMsgId);
+      }
+    }
+
+    if (state.tab === "approvals" && state.selectedApprovalMsgId) {
+      const selectedHeld = visibleHeld.find(
+        (h) => h.message.id === state.selectedApprovalMsgId,
+      );
+      if (selectedHeld) {
+        try {
+          state.approvalThreadDetail = await callAppTool<ThreadDetailPayload>(
+            "app_read_thread",
+            { thread_or_msg_id: selectedHeld.message.thread_id },
+          );
+        } catch {
+          state.approvalThreadDetail = null;
+        }
+      } else {
+        state.approvalThreadDetail = null;
+      }
+    } else if (!state.selectedApprovalMsgId) {
+      state.approvalThreadDetail = null;
+    }
+
     if (state.tab === "analytics") {
       try {
         state.analyticsReport = await callAppTool<AnalyticsReport>(
@@ -564,9 +602,48 @@ async function selectThread(threadId: string): Promise<void> {
   render();
 }
 
+async function selectApproval(
+  msgId: string,
+  threadId: string,
+  silent = false,
+): Promise<void> {
+  const prevThreadId = state.approvalThreadDetail?.thread.thread_id ?? null;
+  state.selectedApprovalMsgId = msgId;
+  if (!silent) {
+    if (prevThreadId !== threadId) {
+      state.expandedApprovalHops.clear();
+      state.approvalThreadDetail = null;
+    }
+    state.approvalThreadLoading = true;
+    state.pendingScrollToHeldApproval = true;
+    render();
+  }
+  try {
+    const td = await callAppTool<ThreadDetailPayload>("app_read_thread", {
+      thread_or_msg_id: threadId,
+    });
+    if (state.selectedApprovalMsgId !== msgId) return;
+    state.approvalThreadDetail = td;
+  } catch (err) {
+    if (!silent) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  } finally {
+    if (state.selectedApprovalMsgId === msgId) {
+      state.approvalThreadLoading = false;
+      render();
+    }
+  }
+}
+
 async function handleApprove(msgId: string): Promise<void> {
   try {
     await callAppTool("app_approve_owner_gate", { message_id: msgId });
+    if (state.selectedApprovalMsgId === msgId) {
+      state.selectedApprovalMsgId = null;
+      state.approvalThreadDetail = null;
+      state.expandedApprovalHops.clear();
+    }
     showToast(`Approved ${msgId} — released for delivery & hop_count reset.`);
     await refreshAll(true);
   } catch (err) {
@@ -577,6 +654,11 @@ async function handleApprove(msgId: string): Promise<void> {
 async function handleDismiss(msgId: string): Promise<void> {
   try {
     await callAppTool("app_dismiss_held", { message_id: msgId });
+    if (state.selectedApprovalMsgId === msgId) {
+      state.selectedApprovalMsgId = null;
+      state.approvalThreadDetail = null;
+      state.expandedApprovalHops.clear();
+    }
     showToast(`Dismissed held message ${msgId}.`);
     await refreshAll(true);
   } catch (err) {
@@ -1177,69 +1259,314 @@ function renderInboxTab(): string {
   `;
 }
 
+function getFilteredHeldMessages(): MessageWithDelivery[] {
+  const allHeld = state.snapshot?.held_messages ?? [];
+  if (state.projectFilter === "ALL") return allHeld;
+  return allHeld.filter(
+    (item) =>
+      item.message.from_project === state.projectFilter ||
+      item.message.to_project === state.projectFilter,
+  );
+}
+
+function plainPreview(body: string, maxLen = 220): string {
+  const flat = body
+    .replace(/```[\s\S]*?```/g, " [code] ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (flat.length <= maxLen) return flat;
+  return `${flat.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function describeHoldReason(
+  item: MessageWithDelivery,
+  thread: ThreadDetailPayload["thread"] | null,
+): { title: string; detail: string; approveLabel: string } {
+  const reason = item.delivery.hold_reason;
+  const from = item.message.from_project;
+  const to = item.message.to_project;
+
+  if (reason === "MAX_HOPS_EXCEEDED") {
+    const hopCount = thread?.hop_count ?? item.message.hop_count;
+    const maxHops = thread?.max_hops ?? 4;
+    return {
+      title: `Automated hop limit reached (${hopCount}/${maxHops})`,
+      detail: `Paused after ${hopCount} automated back-and-forth hop${hopCount === 1 ? "" : "s"} to prevent accidental loops. Check the hop strip and prior turns below — if the workflow is making real progress, approving resets hops to 0 and dispatches this message to ${to}.`,
+      approveLabel: "Approve & Dispatch (Reset Hops)",
+    };
+  }
+
+  if (reason === "NEEDS_OWNER_STATUS" || (!reason && item.message.status === "NEEDS-OWNER")) {
+    return {
+      title: "Sender requested human sign-off (NEEDS-OWNER)",
+      detail: `${from} explicitly flagged this handoff as NEEDS-OWNER. Review the thread context below and approve to release it to ${to}, or open in Inbox to reply as owner.`,
+      approveLabel: "Approve & Dispatch",
+    };
+  }
+
+  if (reason === "ROUTE_ASK_POLICY" || (reason && reason.toUpperCase().includes("ROUTE"))) {
+    return {
+      title: `Held by route governance policy (${reason})`,
+      detail: `Your route policy for ${from} → ${to} is set to ASK. Review the thread timeline below before releasing this message to ${to}.`,
+      approveLabel: "Approve & Dispatch",
+    };
+  }
+
+  return {
+    title: `Held for owner approval (${reason ?? "OWNER_GATE"})`,
+    detail: `This message from ${from} to ${to} is paused before delivery. Review the full thread below to approve, dismiss, or steer in the Inbox.`,
+    approveLabel: "Approve & Dispatch",
+  };
+}
+
 function renderApprovalsTab(): string {
   const allHeld = state.snapshot?.held_messages ?? [];
-  const filteredHeld =
-    state.projectFilter === "ALL"
-      ? allHeld
-      : allHeld.filter(
-          (item) =>
-            item.message.from_project === state.projectFilter ||
-            item.message.to_project === state.projectFilter,
-        );
-
-  const filterBanner =
-    state.projectFilter !== "ALL"
-      ? `<div class="proj-card">
-          <div>Showing held approvals involving <b>${esc(state.projectFilter)}</b> (${filteredHeld.length} of ${allHeld.length} total)</div>
-          <button class="btn btn-sm" id="btn-clear-project-filter">Show All Projects</button>
-        </div>`
-      : "";
+  const filteredHeld = getFilteredHeldMessages();
 
   if (filteredHeld.length === 0) {
     return `
       <div class="section-scroll">
-        ${filterBanner}
+        ${
+          state.projectFilter !== "ALL"
+            ? `<div class="proj-card">
+                <div>Showing held approvals involving <b>${esc(state.projectFilter)}</b> (0 of ${allHeld.length} total)</div>
+                <button class="btn btn-sm" id="btn-clear-project-filter">Show All Projects</button>
+              </div>`
+            : ""
+        }
         <div class="empty">
           No messages currently awaiting owner approval${state.projectFilter !== "ALL" ? ` for <b>${esc(state.projectFilter)}</b>` : ""}.<br/>
-          Messages with <code>status: "NEEDS-OWNER"</code> or threads hitting <code>max_hops</code> appear here before reaching target agents.
+          Messages with <code>status: "NEEDS-OWNER"</code>, routes set to <code>ask</code>, or threads hitting <code>max_hops</code> appear here with full thread context before reaching target agents.
         </div>
       </div>
     `;
   }
 
-  const cards = filteredHeld
+  const selected =
+    filteredHeld.find((item) => item.message.id === state.selectedApprovalMsgId) ??
+    filteredHeld[0]!;
+  const sm = selected.message;
+  const sd = selected.delivery;
+
+  const td =
+    state.approvalThreadDetail &&
+    state.approvalThreadDetail.thread.thread_id === sm.thread_id
+      ? state.approvalThreadDetail
+      : null;
+
+  const threadMessages = td?.messages ?? [selected];
+  const priorMessages = threadMessages.filter((item) => item.message.id !== sm.id);
+  const allPriorExpanded =
+    priorMessages.length > 0 &&
+    priorMessages.every((item) => state.expandedApprovalHops.has(item.message.id));
+
+  const holdInfo = describeHoldReason(selected, td?.thread ?? null);
+
+  const queueCards = filteredHeld
     .map((item) => {
       const m = item.message;
       const d = item.delivery;
+      const isSelected = m.id === sm.id ? "selected" : "";
       return `
-        <div class="msg-card held">
-          <div class="msg-head">
-            <div>
-              <div class="msg-route">
-                <span class="mono">${esc(m.id)}</span>
-                <span>${formatEndpointHtml(m.from_project, item.from_client_type, item.from_session_title)} &rarr; ${formatEndpointHtml(m.to_project, item.to_client_type, item.to_session_title)}</span>
-                <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
-                <span class="badge state-held_owner">${esc(d.hold_reason ?? "NEEDS_OWNER")}</span>
-              </div>
-              ${formatSessionTitlesLine(item.from_session_title, item.to_session_title)}
-            </div>
-            <span class="mono" style="color:var(--fg-2)">${esc(m.thread_id)} &middot; ${esc(relTime(m.created_at))}</span>
+        <div class="thread-card approval-queue-card ${isSelected}" data-select-approval-msg="${esc(m.id)}" data-select-approval-thread="${esc(m.thread_id)}">
+          <div class="thread-card-head">
+            <span class="thread-topic">${esc(m.topic)}</span>
+            <span class="badge state-held_owner">${esc(d.hold_reason ?? "NEEDS_OWNER")}</span>
           </div>
-          <div class="msg-body"><strong>${esc(m.topic)}</strong>\n\n${renderMarkdownLite(m.body)}</div>
-          <div class="msg-foot">
-            <span>Hidden from target agent until approved.</span>
-            <div style="display:flex;gap:6px">
-              <button class="btn btn-sm btn-success" data-approve="${esc(m.id)}">Approve &amp; Dispatch</button>
-              <button class="btn btn-sm btn-danger" data-dismiss="${esc(m.id)}">Dismiss</button>
-            </div>
+          <div class="thread-meta">
+            <span class="mono">${esc(m.id)}</span>
+            <span>&middot;</span>
+            <span>${formatEndpointHtml(m.from_project, item.from_client_type, item.from_session_title)} &rarr; ${formatEndpointHtml(m.to_project, item.to_client_type, item.to_session_title)}</span>
+            <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
+            <span style="margin-left:auto">${esc(relTime(m.created_at))}</span>
           </div>
+          ${formatSessionTitlesLine(item.from_session_title, item.to_session_title)}
+          <div class="thread-preview">${esc(plainPreview(m.body, 110))}</div>
         </div>
       `;
     })
     .join("");
 
-  return `<div class="section-scroll">${filterBanner}${cards}</div>`;
+  const hopStripHtml =
+    threadMessages.length > 0
+      ? `
+        <div class="hop-strip" aria-label="Thread hop progression">
+          <span class="hop-strip-label">HOPS</span>
+          <div class="hop-strip-chips">
+            ${threadMessages
+              .map((item, idx) => {
+                const hm = item.message;
+                const hd = item.delivery;
+                const isTarget = hm.id === sm.id;
+                const isOtherHeld = !isTarget && hd.state === "held_owner";
+                const chipClass = isTarget
+                  ? "held"
+                  : isOtherHeld
+                    ? "held-other"
+                    : "";
+                const arrow = idx > 0 ? `<span class="hop-arrow">&rarr;</span>` : "";
+                return `${arrow}<button type="button" class="hop-chip ${chipClass}" data-jump-approval-msg="${esc(hm.id)}" title="${esc(hm.id)}: ${esc(hm.from_project)} → ${esc(hm.to_project)} (${esc(hm.status)}, hop ${hm.hop_count})">
+                  <span class="mono">h${hm.hop_count}</span>
+                  <span>${esc(hm.from_project)}&rarr;${esc(hm.to_project)}</span>
+                  ${isTarget ? `<span class="hop-chip-tag">HELD</span>` : ""}
+                </button>`;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+  const timelineCards = threadMessages
+    .map((item) => {
+      const m = item.message;
+      const d = item.delivery;
+      const isTarget = m.id === sm.id;
+      const isOtherHeld = !isTarget && d.state === "held_owner";
+      const isCancelled = Boolean(d.cancelled_at);
+
+      if (isTarget) {
+        return `
+          <div class="msg-card held held-focus" data-held-focus="true" data-approval-msg-card="${esc(m.id)}">
+            <div class="msg-head held-focus-head">
+              <div>
+                <div class="msg-route">
+                  <span class="badge state-held_owner">AWAITING APPROVAL</span>
+                  <span class="mono">${esc(m.id)}</span>
+                  <span>${formatEndpointHtml(m.from_project, item.from_client_type, item.from_session_title)} &rarr; ${formatEndpointHtml(m.to_project, item.to_client_type, item.to_session_title)}</span>
+                  <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
+                  <span class="badge state-held_owner">${esc(d.hold_reason ?? "NEEDS_OWNER")}</span>
+                </div>
+                ${formatSessionTitlesLine(item.from_session_title, item.to_session_title)}
+              </div>
+              <span class="mono" style="color:var(--fg-2)">hop ${m.hop_count} &middot; ${esc(relTime(m.created_at))}</span>
+            </div>
+            <div class="msg-body">${renderMarkdownLite(m.body)}</div>
+            <div class="msg-foot">
+              <div>
+                <span>mode: <b>${esc(d.effective_mode)}</b></span>
+                ${item.mirror_path ? ` &middot; <button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
+              </div>
+              <span class="mono" style="color:var(--warn-fg)">Blocked from ${esc(m.to_project)}</span>
+            </div>
+          </div>
+        `;
+      }
+
+      const isExpanded = state.expandedApprovalHops.has(m.id);
+      return `
+        <div class="msg-card prior-hop ${isExpanded ? "expanded" : "collapsed"} ${isOtherHeld ? "held" : ""}" data-approval-msg-card="${esc(m.id)}">
+          <div class="msg-head prior-hop-head" data-toggle-approval-hop="${esc(m.id)}" role="button" tabindex="0" aria-expanded="${isExpanded ? "true" : "false"}">
+            <div style="min-width:0;flex:1">
+              <div class="msg-route">
+                <span class="prior-chevron">${isExpanded ? "&#9662;" : "&#9656;"}</span>
+                <span class="mono">${esc(m.id)}</span>
+                <span>${formatEndpointHtml(m.from_project, item.from_client_type, item.from_session_title)} &rarr; ${formatEndpointHtml(m.to_project, item.to_client_type, item.to_session_title)}</span>
+                <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
+                ${
+                  isCancelled
+                    ? `<span class="badge state-failed">CANCELLED</span>`
+                    : `<span class="badge state-${esc(d.state)}">${esc(d.state)}</span>`
+                }
+              </div>
+              ${formatSessionTitlesLine(item.from_session_title, item.to_session_title)}
+              ${
+                !isExpanded
+                  ? `<div class="prior-hop-preview">${esc(plainPreview(m.body, 220))}</div>`
+                  : ""
+              }
+            </div>
+            <span class="mono" style="color:var(--fg-2);flex-shrink:0">hop ${m.hop_count} &middot; ${esc(relTime(m.created_at))}</span>
+          </div>
+          ${
+            isExpanded
+              ? `
+                <div class="msg-body">${renderMarkdownLite(m.body)}</div>
+                <div class="msg-foot">
+                  <div>
+                    <span>mode: <b>${esc(d.effective_mode)}</b></span>
+                    ${d.acked_at && !isCancelled ? ` &middot; acked ${esc(relTime(d.acked_at))}` : ""}
+                    ${d.approved_at ? ` &middot; approved by ${esc(d.approved_by ?? "owner")}` : ""}
+                    ${item.mirror_path ? ` &middot; <button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
+                  </div>
+                  <button class="btn btn-sm" data-toggle-approval-hop="${esc(m.id)}">Collapse</button>
+                </div>
+              `
+              : ""
+          }
+        </div>
+      `;
+    })
+    .join("");
+
+  const hopsSummary = td
+    ? `hops ${td.thread.hop_count}/${td.thread.max_hops} · ${td.messages.length} message(s)`
+    : state.approvalThreadLoading
+      ? `hop ${sm.hop_count} · loading thread...`
+      : `hop ${sm.hop_count}`;
+
+  return `
+    <div class="split">
+      <div class="pane-left">
+        <div class="filters">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <span style="font-weight:600;font-size:12.5px">Pending Approvals (${filteredHeld.length}${state.projectFilter !== "ALL" ? `/${allHeld.length}` : ""})</span>
+            ${
+              state.projectFilter !== "ALL"
+                ? `<button class="btn btn-sm" id="btn-clear-project-filter">All Projects</button>`
+                : `<span style="font-size:11px;color:var(--fg-2)">Review thread</span>`
+            }
+          </div>
+          ${
+            state.projectFilter !== "ALL"
+              ? `<div style="font-size:11px;color:var(--fg-2)">Filtered to <b>${esc(state.projectFilter)}</b></div>`
+              : ""
+          }
+        </div>
+        <div class="thread-list">${queueCards}</div>
+      </div>
+      <div class="pane-right">
+        <div class="detail-header">
+          <div style="min-width:0">
+            <div class="detail-title">${esc(sm.topic)}</div>
+            <div class="detail-sub">${esc(sm.thread_id)} &middot; ${esc(hopsSummary)}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${
+              priorMessages.length > 0
+                ? `<button class="btn btn-sm" id="btn-toggle-all-approval-hops" data-expand-next="${allPriorExpanded ? "false" : "true"}">${allPriorExpanded ? "Collapse prior hops" : `Expand prior (${priorMessages.length})`}</button>`
+                : ""
+            }
+            <button class="btn btn-sm" data-open-approval-in-inbox="${esc(sm.thread_id)}" data-open-approval-archived="${td?.thread.archived_at ? "true" : "false"}">Open in Inbox</button>
+          </div>
+        </div>
+        <div class="hold-callout">
+          <div class="hold-callout-head">
+            <span class="badge state-held_owner">${esc(sd.hold_reason ?? "NEEDS_OWNER")}</span>
+            <strong>${esc(holdInfo.title)}</strong>
+          </div>
+          <div class="hold-callout-body">${esc(holdInfo.detail)}</div>
+        </div>
+        ${hopStripHtml}
+        <div class="messages-scroll">
+          ${
+            state.approvalThreadLoading && !td
+              ? `<div class="approval-loading-note">Loading prior thread messages...</div>`
+              : ""
+          }
+          ${timelineCards}
+        </div>
+        <div class="approval-action-bar">
+          <span class="approval-action-note">Hidden from <b>${esc(sm.to_project)}</b> until approved.</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-sm" data-open-approval-in-inbox="${esc(sm.thread_id)}" data-open-approval-archived="${td?.thread.archived_at ? "true" : "false"}">Open in Inbox</button>
+            <button class="btn btn-sm btn-danger" data-dismiss="${esc(sm.id)}">Dismiss</button>
+            <button class="btn btn-sm btn-success" data-approve="${esc(sm.id)}">${esc(holdInfo.approveLabel)}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 function renderSessionsTab(): string {
@@ -1777,6 +2104,23 @@ function render(): void {
   const nextSectionScroll = root.querySelector<HTMLElement>(".section-scroll");
   if (nextSectionScroll) nextSectionScroll.scrollTop = savedSectionScroll;
 
+  if (
+    state.pendingScrollToHeldApproval &&
+    state.tab === "approvals" &&
+    !state.approvalThreadLoading &&
+    nextMessagesScroll
+  ) {
+    const heldCard = nextMessagesScroll.querySelector<HTMLElement>('[data-held-focus="true"]');
+    if (heldCard) {
+      state.pendingScrollToHeldApproval = false;
+      const containerRect = nextMessagesScroll.getBoundingClientRect();
+      const cardRect = heldCard.getBoundingClientRect();
+      const desiredTop =
+        nextMessagesScroll.scrollTop + (cardRect.top - containerRect.top) - 12;
+      nextMessagesScroll.scrollTop = Math.max(0, desiredTop);
+    }
+  }
+
   if (searchWasFocused) {
     const nextSearch = document.getElementById("inbox-search-input");
     if (nextSearch instanceof HTMLInputElement) {
@@ -1826,6 +2170,23 @@ function bindEvents(): void {
       if (state.tab === "analytics") {
         void refreshAnalytics(false);
         return;
+      }
+      if (state.tab === "approvals") {
+        const visibleHeld = getFilteredHeldMessages();
+        if (visibleHeld.length > 0) {
+          const target =
+            visibleHeld.find((h) => h.message.id === state.selectedApprovalMsgId) ??
+            visibleHeld[0]!;
+          if (
+            !state.approvalThreadDetail ||
+            state.approvalThreadDetail.thread.thread_id !== target.message.thread_id
+          ) {
+            void selectApproval(target.message.id, target.message.thread_id, false);
+            return;
+          }
+          state.selectedApprovalMsgId = target.message.id;
+          state.pendingScrollToHeldApproval = true;
+        }
       }
       render();
     });
@@ -1940,7 +2301,93 @@ function bindEvents(): void {
 
   document.getElementById("btn-clear-project-filter")?.addEventListener("click", () => {
     state.projectFilter = "ALL";
+    if (state.tab === "approvals") {
+      const visibleHeld = getFilteredHeldMessages();
+      if (visibleHeld.length > 0 && !state.selectedApprovalMsgId) {
+        void selectApproval(visibleHeld[0]!.message.id, visibleHeld[0]!.message.thread_id, false);
+        return;
+      }
+    }
     render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-select-approval-msg]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const msgId = el.dataset.selectApprovalMsg;
+      const threadId = el.dataset.selectApprovalThread;
+      if (msgId && threadId) {
+        void selectApproval(msgId, threadId, false);
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-approval-hop]").forEach((el) => {
+    const toggle = () => {
+      const msgId = el.dataset.toggleApprovalHop;
+      if (!msgId) return;
+      if (state.expandedApprovalHops.has(msgId)) {
+        state.expandedApprovalHops.delete(msgId);
+      } else {
+        state.expandedApprovalHops.add(msgId);
+      }
+      render();
+    };
+    el.addEventListener("click", toggle);
+    el.addEventListener("keydown", (ev) => {
+      if ((ev as KeyboardEvent).key === "Enter" || (ev as KeyboardEvent).key === " ") {
+        ev.preventDefault();
+        toggle();
+      }
+    });
+  });
+
+  document.getElementById("btn-toggle-all-approval-hops")?.addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLElement;
+    const expandAll = btn.dataset.expandNext === "true";
+    const msgs = state.approvalThreadDetail?.messages ?? [];
+    state.expandedApprovalHops.clear();
+    if (expandAll) {
+      for (const item of msgs) {
+        if (item.message.id !== state.selectedApprovalMsgId) {
+          state.expandedApprovalHops.add(item.message.id);
+        }
+      }
+    }
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-jump-approval-msg]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const msgId = el.dataset.jumpApprovalMsg;
+      if (!msgId) return;
+      if (msgId !== state.selectedApprovalMsgId) {
+        state.expandedApprovalHops.add(msgId);
+        render();
+      }
+      const scroller = document.querySelector<HTMLElement>(".messages-scroll");
+      const card = scroller?.querySelector<HTMLElement>(
+        `[data-approval-msg-card="${CSS.escape(msgId)}"]`,
+      );
+      if (scroller && card) {
+        const containerRect = scroller.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        const targetTop = scroller.scrollTop + (cardRect.top - containerRect.top) - 10;
+        scroller.scrollTop = Math.max(0, targetTop);
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-approval-in-inbox]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tid = el.dataset.openApprovalInInbox;
+      const isArchived = el.dataset.openApprovalArchived === "true";
+      if (!tid) return;
+      state.tab = "inbox";
+      state.datePreset = "ALL";
+      state.projectFilter = "ALL";
+      state.statusFilter = isArchived ? "ARCHIVED" : "ALL";
+      void selectThread(tid);
+    });
   });
 
   document.querySelectorAll<HTMLElement>("[data-date-preset]").forEach((el) => {
