@@ -165,8 +165,9 @@ agent-mesh-messenger archive THR-xxxxxxxx        # Archive completed thread
 agent-mesh-messenger maintain [--dry-run]        # Run Archive -> Purge retention & WAL reclaim
 agent-mesh-messenger stats [--today|--week|--month|--all] [--export csv|json]
 agent-mesh-messenger ui [--port 4789]            # Launch loopback web UI (Inbox + Analytics)
-agent-mesh-messenger external-push <passive|notify|wake> [--project <alias>] [--notify-held on|off]
-agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp>
+agent-mesh-messenger tray <install|start|stop|status> # Native macOS Menu Bar attention badge & clickable growls
+agent-mesh-messenger external-push <passive|notify|wake> [--project <alias>] [--notify-held on|off] [--sound on|off] [--renudge <min>]
+agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp> [--enable-ui]
 ```
 
 > **Security & Threat Model:** See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for trust boundaries, anti-spoofing, `--agent-only` lockdown, fail-closed `policy.json`, held-message search exclusion, and loopback CSRF defenses.
@@ -191,8 +192,9 @@ agent-mesh-messenger setup-client <claude|claude-desktop|codex|cursor|mcp>
 ├── docs/
 │   ├── THREAT_MODEL.md        # Trust boundaries, threat matrix & security mitigations
 │   └── screenshots/           # Synthetic demo screenshots (Inbox, Analytics, Sessions)
+├── native/macos/              # Zero-dependency Swift macOS Menu Bar companion (NSStatusItem + clickable growls)
 ├── scripts/build.mjs          # esbuild bundler + tri-platform plugin & marketplace assembler
-└── tests/                     # 42 automated tests across 13 suites
+└── tests/                     # 46 automated tests across 14 suites
 ```
 
 ## License

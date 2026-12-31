@@ -7,6 +7,7 @@ import { createMessengerMcpServer } from "./tools.js";
 interface ServerCliArgs {
   dataDir?: string;
   agentOnly: boolean;
+  enableUi: boolean;
   clientType?: string;
   cwd?: string;
   sessionId?: string;
@@ -46,7 +47,7 @@ function formatClientDisplayName(clientType: string): string {
 }
 
 function parseServerArgs(argv: string[]): ServerCliArgs {
-  const out: ServerCliArgs = { agentOnly: false };
+  const out: ServerCliArgs = { agentOnly: false, enableUi: false };
   const getVal = (i: number, flag: string): [string | undefined, number] => {
     const token = argv[i] ?? "";
     const prefix = `${flag}=`;
@@ -63,6 +64,10 @@ function parseServerArgs(argv: string[]): ServerCliArgs {
     const arg = argv[i] ?? "";
     if (arg === "--agent-only") {
       out.agentOnly = true;
+      continue;
+    }
+    if (arg === "--enable-ui") {
+      out.enableUi = true;
       continue;
     }
     for (const [flag, key] of [
@@ -95,7 +100,11 @@ async function main(): Promise<void> {
   const isExternalClient = Boolean(
     normalizedClient && normalizedClient !== "antigravity",
   );
-  const agentOnly = args.agentOnly || isExternalClient;
+  // External CLI hosts default to agentOnly so models can never invoke owner app_* tools.
+  // SEP-1865 UI hosts (Claude Desktop, or desktop clients opted in with --enable-ui) can
+  // expose ui:// + visibility:["app"] safely while still binding sender conversation_id.
+  const sep1865UiHost = normalizedClient === "claude-desktop" || args.enableUi;
+  const agentOnly = args.agentOnly || (isExternalClient && !sep1865UiHost);
 
   // Ensure DB and schema migrations are initialized once at startup.
   const initBus = new MessageBus(args.dataDir);

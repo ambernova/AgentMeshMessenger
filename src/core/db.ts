@@ -219,6 +219,22 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 8,
+    name: "notification_receipts_renudge",
+    sql: `
+      CREATE TABLE IF NOT EXISTS notification_receipts_v8 (
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('held_owner', 'held_owner_renudge', 'external_notify')),
+        notified_at TEXT NOT NULL,
+        PRIMARY KEY (message_id, kind)
+      );
+      INSERT OR IGNORE INTO notification_receipts_v8 (message_id, kind, notified_at)
+      SELECT message_id, kind, notified_at FROM notification_receipts;
+      DROP TABLE notification_receipts;
+      ALTER TABLE notification_receipts_v8 RENAME TO notification_receipts;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

@@ -108,6 +108,7 @@ export class PushRouterEngine {
   private readonly homeDir?: string;
   private readonly client: AntigravityRuntimeClient;
   private readonly externalDispatcher: ExternalDispatcher;
+  private readonly uiBaseUrl?: string;
   private readonly onLog?: (line: string) => void;
   private runningTick = false;
   private pendingWake = false;
@@ -122,13 +123,21 @@ export class PushRouterEngine {
     homeDir?: string;
     client: AntigravityRuntimeClient;
     externalDispatcher?: ExternalDispatcher;
+    uiBaseUrl?: string;
     onLog?: (line: string) => void;
   }) {
     this.homeDir = options.homeDir;
     this.client = options.client;
     this.externalDispatcher =
       options.externalDispatcher ?? new LiveExternalDispatcher();
+    this.uiBaseUrl = options.uiBaseUrl;
     this.onLog = options.onLog;
+  }
+
+  private buildUiUrl(params: Record<string, string>): string | undefined {
+    if (!this.uiBaseUrl) return undefined;
+    const qs = new URLSearchParams(params).toString();
+    return `${this.uiBaseUrl.replace(/\/$/, "")}/?${qs}`;
   }
 
   private log(msg: string): void {
@@ -416,6 +425,10 @@ export class PushRouterEngine {
                 title: "AgentMeshMessenger — Message Waiting",
                 subtitle: `${msg.from_project} → ${del.to_project} (${target.client_type})`,
                 body: `${msg.id}: ${msg.topic}`,
+                urgency: "normal",
+                sound: false,
+                openUrl: this.buildUiUrl({ tab: "inbox", thread: msg.thread_id }),
+                group: `agentmesh-msg-${msg.id}`,
               });
               bus.recordNotificationReceipt(msg.id, "external_notify");
               bus.audit.log("external_notified", {
@@ -506,6 +519,10 @@ export class PushRouterEngine {
                   title: `AgentMeshMessenger — Woke ${target.client_type}`,
                   subtitle: `${msg.from_project} → ${del.to_project} (${msg.id})`,
                   body: msg.topic,
+                  urgency: "normal",
+                  sound: false,
+                  openUrl: this.buildUiUrl({ tab: "inbox", thread: msg.thread_id }),
+                  group: `agentmesh-wake-${msg.id}`,
                 });
                 bus.recordNotificationReceipt(msg.id, "external_notify");
                 outcome.notified_external.push(msg.id);
@@ -540,6 +557,10 @@ export class PushRouterEngine {
                 title: `AgentMeshMessenger — Action Needed (${target.client_type})`,
                 subtitle: `${msg.from_project} → ${del.to_project} (${msg.id})`,
                 body: `Auto-wake failed; open session for: ${msg.topic}`,
+                urgency: "critical",
+                sound: config.router.notify_sound,
+                openUrl: this.buildUiUrl({ tab: "inbox", thread: msg.thread_id }),
+                group: `agentmesh-err-${msg.id}`,
               });
               bus.recordNotificationReceipt(msg.id, "external_notify");
               outcome.notified_external.push(msg.id);
@@ -613,7 +634,7 @@ export class PushRouterEngine {
         outcome.deferred_no_session.push(msg.id);
       }
 
-      // Instant OS Visibility: one-time alert for any newly held owner-gate messages
+      // Instant OS Visibility: Tier-1 alert for any newly held owner-gate messages
       if (config.router.notify_on_held) {
         const unnotifiedHeld = bus.listUnnotifiedHeldDeliveries();
         for (const heldItem of unnotifiedHeld) {
@@ -623,6 +644,10 @@ export class PushRouterEngine {
             title: "AgentMeshMessenger — Owner Approval Needed",
             subtitle: `${hm.from_project} → ${hm.to_project} (${hd.hold_reason ?? hm.status})`,
             body: `${hm.id}: ${hm.topic}`,
+            urgency: "critical",
+            sound: config.router.notify_sound,
+            openUrl: this.buildUiUrl({ tab: "approvals", msg: hm.id }),
+            group: `agentmesh-held-${hm.id}`,
           });
           bus.recordNotificationReceipt(hm.id, "held_owner");
           bus.audit.log("owner_gate_notified", {
@@ -633,6 +658,33 @@ export class PushRouterEngine {
             hold_reason: hd.hold_reason,
           });
           outcome.notified_held.push(hm.id);
+        }
+
+        // One-time gentle re-nudge if a held approval stays unreviewed past notify_renudge_minutes
+        const renudgeMins = config.router.notify_renudge_minutes ?? 15;
+        if (renudgeMins > 0) {
+          const overdueHeld = bus.listHeldDeliveriesNeedingRenudge(renudgeMins);
+          for (const heldItem of overdueHeld) {
+            const hm = heldItem.message;
+            const hd = heldItem.delivery;
+            await this.externalDispatcher.sendOsNotification({
+              title: "AgentMeshMessenger — Approval Reminder",
+              subtitle: `Still waiting (${renudgeMins}m+): ${hm.from_project} → ${hm.to_project} (${hd.hold_reason ?? hm.status})`,
+              body: `${hm.id}: ${hm.topic}`,
+              urgency: "critical",
+              sound: config.router.notify_sound,
+              openUrl: this.buildUiUrl({ tab: "approvals", msg: hm.id }),
+              group: `agentmesh-held-${hm.id}`,
+            });
+            bus.recordNotificationReceipt(hm.id, "held_owner_renudge");
+            bus.audit.log("owner_gate_renudged", {
+              message_id: hm.id,
+              thread_id: hm.thread_id,
+              renudge_minutes: renudgeMins,
+              hold_reason: hd.hold_reason,
+            });
+            outcome.notified_held.push(hm.id);
+          }
         }
       }
     } finally {

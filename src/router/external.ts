@@ -28,6 +28,14 @@ export interface OsNotificationRequest {
   title: string;
   subtitle: string;
   body: string;
+  /** Tier-1 ('critical') plays sound & requests high priority; Tier-2 ('normal') is silent/subtle. */
+  urgency?: "critical" | "normal";
+  /** Play notification sound when urgency === 'critical' (default true). */
+  sound?: boolean;
+  /** Optional deep-link URL opened when clicking the notification (supported by terminal-notifier). */
+  openUrl?: string;
+  /** Optional deduplication group ID for notification banners. */
+  group?: string;
 }
 
 export interface ExternalDispatcher {
@@ -246,12 +254,44 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
     const title = clean(req.title, 100);
     const subtitle = clean(req.subtitle, 120);
     const body = clean(req.body, 200);
+    const isCritical = req.urgency === "critical";
+    const playSound = isCritical && req.sound !== false;
+    const openUrl =
+      req.openUrl && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(req.openUrl)
+        ? req.openUrl
+        : undefined;
 
     try {
       if (process.platform === "darwin") {
+        // Prefer terminal-notifier when available (supports clickable -open deep-links)
+        if (openUrl) {
+          try {
+            const tnArgs = [
+              "-title",
+              title,
+              "-subtitle",
+              subtitle,
+              "-message",
+              body,
+              "-open",
+              openUrl,
+            ];
+            if (req.group) {
+              tnArgs.push("-group", clean(req.group, 80));
+            }
+            if (playSound) {
+              tnArgs.push("-sound", "Glass");
+            }
+            await execFileAsync("terminal-notifier", tnArgs, { timeoutMs: 5_000 });
+            return true;
+          } catch {
+            // Fall through to built-in osascript when terminal-notifier is not installed
+          }
+        }
         // Pass text strictly via argv — zero AppleScript quoting/injection risk
-        const script =
-          "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\nend run";
+        const script = playSound
+          ? 'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name "Glass"\nend run'
+          : "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\nend run";
         await execFileAsync(
           "osascript",
           ["-e", script, body, title, subtitle],
@@ -260,11 +300,12 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
         return true;
       }
       if (process.platform === "linux") {
-        await execFileAsync(
-          "notify-send",
-          [title, `${subtitle ? `${subtitle}\n` : ""}${body}`],
-          { timeoutMs: 5_000 },
-        );
+        const nsArgs = [
+          ...(isCritical ? ["-u", "critical"] : ["-u", "normal"]),
+          title,
+          `${subtitle ? `${subtitle}\n` : ""}${body}`,
+        ];
+        await execFileAsync("notify-send", nsArgs, { timeoutMs: 5_000 });
         return true;
       }
       return false;

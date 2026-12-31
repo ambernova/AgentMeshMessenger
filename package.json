@@ -19,6 +19,7 @@
     "dist/plugins/antigravity/**",
     "dist/plugins/claude-code/**",
     "dist/plugins/codex/**",
+    "native/macos/AgentMeshTray.swift",
     "README.md",
     "LICENSE",
     "SECURITY.md"

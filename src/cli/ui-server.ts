@@ -112,6 +112,53 @@ export function createStandaloneUiHandler(options: {
         return jsonResponse(200, { ok: true, mode: "standalone-ui" });
       }
 
+      if (req.method === "GET" && url.pathname === "/api/tray-status") {
+        const headerToken = getHeader(req.headers, "x-agy-token") ?? "";
+        if (!headerToken || !safeTokenEquals(headerToken, token)) {
+          return jsonResponse(403, {
+            ok: false,
+            error: "INVALID_TOKEN",
+            message: "Missing or invalid UI session token.",
+          });
+        }
+        const bus = new MessageBus(options.homeDir, { skipMigrations: true });
+        try {
+          const threads = bus.listThreadSummaries(100).filter((t) => !t.archived_at);
+          const unreadCount = threads.reduce((acc, t) => acc + t.unread_count, 0);
+          const heldItems = bus.listHeldSummaries(undefined, 50);
+          const sessions = bus.listSessions();
+          const idleCount = sessions.filter(
+            (s) => s.live_run_state === "RUN_STATE_IDLE" || s.client_type !== "antigravity",
+          ).length;
+          const runningCount = sessions.filter(
+            (s) => s.live_run_state === "RUN_STATE_RUNNING",
+          ).length;
+          return jsonResponse(200, {
+            ok: true,
+            ui_url: `http://127.0.0.1:${port}`,
+            held_count: heldItems.length,
+            unread_count: unreadCount,
+            session_count: sessions.length,
+            idle_sessions: idleCount,
+            running_sessions: runningCount,
+            held_items: heldItems.map((item) => ({
+              id: item.id,
+              thread_id: item.thread_id,
+              from_project: item.from_project,
+              to_project: item.to_project,
+              from_client: item.from_client_type,
+              to_client: item.to_client_type,
+              topic: item.topic,
+              status: item.status,
+              hold_reason: item.hold_reason,
+              created_at: item.created_at,
+            })),
+          });
+        } finally {
+          bus.close();
+        }
+      }
+
       if (req.method === "POST" && url.pathname === "/api/tool") {
         const origin = getHeader(req.headers, "origin");
         if (!isAllowedOrigin(origin, port)) {

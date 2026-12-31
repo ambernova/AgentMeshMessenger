@@ -1851,6 +1851,77 @@ export class MessageBus {
       );
   }
 
+  /**
+   * Metadata-only summary of currently held_owner deliveries (never exposes message bodies).
+   * Safe for CLI hooks and the local Menu Bar tray indicator.
+   */
+  listHeldSummaries(
+    projectFilter?: string,
+    limit = 50,
+  ): Array<{
+    id: string;
+    thread_id: string;
+    from_project: string;
+    to_project: string;
+    from_client_type: string | null;
+    to_client_type: string | null;
+    topic: string;
+    status: MessageStatus;
+    hold_reason: string;
+    created_at: string;
+  }> {
+    const safeLimit = Math.min(Math.max(limit, 1), 200);
+    const params: Array<string | number> = [];
+    let where = "WHERE d.state = 'held_owner'";
+    if (projectFilter) {
+      where += " AND (m.from_project = ? OR d.to_project = ?)";
+      params.push(projectFilter, projectFilter);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.thread_id, m.from_project, d.to_project,
+                m.topic, m.status, d.hold_reason, m.created_at,
+                sf.client_type AS from_client_type,
+                st.client_type AS to_client_type
+         FROM messages m
+         JOIN deliveries d ON d.message_id = m.id
+         LEFT JOIN sessions sf ON sf.conversation_id = m.from_conversation_id
+         LEFT JOIN sessions st ON st.conversation_id = COALESCE(d.target_conversation_id, d.acked_by_conversation_id)
+         ${where}
+         ORDER BY m.seq DESC
+         LIMIT ?`,
+      )
+      .all(...params, safeLimit) as Array<{
+      id: string;
+      thread_id: string;
+      from_project: string;
+      to_project: string;
+      topic: string;
+      status: MessageStatus;
+      hold_reason: string | null;
+      created_at: string;
+      from_client_type: string | null;
+      to_client_type: string | null;
+    }>;
+
+    const defaults = this.buildProjectSessionDefaultsMap();
+    return rows.map((r) => ({
+      id: r.id,
+      thread_id: r.thread_id,
+      from_project: r.from_project,
+      to_project: r.to_project,
+      from_client_type:
+        r.from_client_type ??
+        (r.from_project === "owner" ? "owner" : defaults.get(r.from_project)?.client_type ?? null),
+      to_client_type:
+        r.to_client_type ?? defaults.get(r.to_project)?.client_type ?? null,
+      topic: r.topic,
+      status: r.status,
+      hold_reason: r.hold_reason ?? r.status,
+      created_at: r.created_at,
+    }));
+  }
+
   listUnnotifiedHeldDeliveries(): MessageWithDelivery[] {
     const rows = this.db
       .prepare(
@@ -1866,9 +1937,33 @@ export class MessageBus {
     return rows.map(mapJoinedRow);
   }
 
+  /**
+   * Returns held_owner messages that received an initial 'held_owner' alert at least
+   * `renudgeMinutes` ago and have NOT yet received a one-time 'held_owner_renudge' reminder.
+   */
+  listHeldDeliveriesNeedingRenudge(renudgeMinutes: number): MessageWithDelivery[] {
+    if (renudgeMinutes <= 0) return [];
+    const cutoffIso = new Date(Date.now() - renudgeMinutes * 60_000).toISOString();
+    const rows = this.db
+      .prepare(
+        `${JOINED_SELECT}
+         JOIN notification_receipts nr0
+           ON nr0.message_id = m.id AND nr0.kind = 'held_owner'
+         WHERE d.state = 'held_owner'
+           AND nr0.notified_at <= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM notification_receipts nr1
+             WHERE nr1.message_id = m.id AND nr1.kind = 'held_owner_renudge'
+           )
+         ORDER BY m.seq ASC`,
+      )
+      .all(cutoffIso) as unknown as JoinedMessageRow[];
+    return rows.map(mapJoinedRow);
+  }
+
   hasNotificationReceipt(
     messageId: string,
-    kind: "held_owner" | "external_notify",
+    kind: "held_owner" | "held_owner_renudge" | "external_notify",
   ): boolean {
     const row = this.db
       .prepare(
@@ -1880,7 +1975,7 @@ export class MessageBus {
 
   recordNotificationReceipt(
     messageId: string,
-    kind: "held_owner" | "external_notify",
+    kind: "held_owner" | "held_owner_renudge" | "external_notify",
   ): void {
     const now = new Date().toISOString();
     withImmediateTransaction(this.db, () => {
@@ -2538,6 +2633,9 @@ export class MessageBus {
     external_push_mode?: ExternalPushMode;
     notify_on_held?: boolean;
     notify_on_external_wake?: boolean;
+    notify_sound?: boolean;
+    notify_renudge_minutes?: number;
+    ui_port?: number;
     claude_wake_mode?: ClaudeWakeMode;
     claude_permission_mode?: ClaudePermissionMode;
   }): AppConfig {
@@ -2550,6 +2648,15 @@ export class MessageBus {
     }
     if (patch.notify_on_external_wake !== undefined) {
       cfg.router.notify_on_external_wake = patch.notify_on_external_wake;
+    }
+    if (patch.notify_sound !== undefined) {
+      cfg.router.notify_sound = patch.notify_sound;
+    }
+    if (patch.notify_renudge_minutes !== undefined) {
+      cfg.router.notify_renudge_minutes = patch.notify_renudge_minutes;
+    }
+    if (patch.ui_port !== undefined) {
+      cfg.router.ui_port = patch.ui_port;
     }
     if (patch.claude_wake_mode !== undefined) {
       cfg.router.claude_wake_mode = patch.claude_wake_mode;

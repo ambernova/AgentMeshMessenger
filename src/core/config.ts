@@ -31,6 +31,9 @@ export const DEFAULT_CONFIG: AppConfig = {
     external_push_mode: "passive",
     notify_on_held: true,
     notify_on_external_wake: true,
+    notify_sound: true,
+    notify_renudge_minutes: 15,
+    ui_port: 4789,
     claude_wake_mode: "bg",
     claude_permission_mode: "acceptEdits",
     external_busy_stale_seconds: 600,
@@ -149,6 +152,23 @@ export function loadConfig(configPath: string): AppConfig {
         typeof parsed.router?.notify_on_external_wake === "boolean"
           ? parsed.router.notify_on_external_wake
           : DEFAULT_CONFIG.router.notify_on_external_wake,
+      notify_sound:
+        typeof parsed.router?.notify_sound === "boolean"
+          ? parsed.router.notify_sound
+          : DEFAULT_CONFIG.router.notify_sound,
+      notify_renudge_minutes:
+        typeof parsed.router?.notify_renudge_minutes === "number" &&
+        Number.isInteger(parsed.router.notify_renudge_minutes) &&
+        parsed.router.notify_renudge_minutes >= 0
+          ? parsed.router.notify_renudge_minutes
+          : DEFAULT_CONFIG.router.notify_renudge_minutes,
+      ui_port:
+        typeof parsed.router?.ui_port === "number" &&
+        Number.isInteger(parsed.router.ui_port) &&
+        parsed.router.ui_port >= 0 &&
+        parsed.router.ui_port <= 65535
+          ? parsed.router.ui_port
+          : DEFAULT_CONFIG.router.ui_port,
       claude_wake_mode: parseClaudeWakeMode(
         parsed.router?.claude_wake_mode,
         DEFAULT_CONFIG.router.claude_wake_mode,

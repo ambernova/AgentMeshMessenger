@@ -276,12 +276,14 @@ describe("Cross-Agent MCP Support (Claude Code / Codex <-> Antigravity)", () => 
       client: string;
       command: string;
       agent_only: boolean;
+      ui_enabled: boolean;
       config_path: string;
       args: string[];
     };
     assert.equal(parsedDesktop.client, "claude-desktop");
     assert.equal(parsedDesktop.command, process.execPath);
-    assert.equal(parsedDesktop.agent_only, true);
+    assert.equal(parsedDesktop.agent_only, false);
+    assert.equal(parsedDesktop.ui_enabled, true);
     assert.ok(parsedDesktop.config_path.endsWith("claude_desktop_config.json"));
     assert.ok(parsedDesktop.args.includes("--role"));
     assert.ok(parsedDesktop.args.includes("coordinator"));

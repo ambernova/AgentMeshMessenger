@@ -35,6 +35,12 @@ const INBOX_ENTRYPOINT_META = {
       },
     ],
   },
+  "openai/ui": {
+    entrypoints: [
+      { type: "global" },
+      { type: "thread" },
+    ],
+  },
 };
 
 function loadInboxHtml(): string {
@@ -1119,6 +1125,9 @@ export function createMessengerMcpServer(
         external_push_mode: z.enum([...EXTERNAL_PUSH_MODES, "inherit"]).optional(),
         notify_on_held: z.boolean().optional(),
         notify_on_external_wake: z.boolean().optional(),
+        notify_sound: z.boolean().optional(),
+        notify_renudge_minutes: z.number().int().min(0).max(1440).optional(),
+        ui_port: z.number().int().min(0).max(65535).optional(),
         claude_wake_mode: z.enum(CLAUDE_WAKE_MODES).optional(),
         claude_permission_mode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
       },
@@ -1143,6 +1152,9 @@ export function createMessengerMcpServer(
                   : undefined,
               notify_on_held: args.notify_on_held,
               notify_on_external_wake: args.notify_on_external_wake,
+              notify_sound: args.notify_sound,
+              notify_renudge_minutes: args.notify_renudge_minutes,
+              ui_port: args.ui_port,
               claude_wake_mode: args.claude_wake_mode,
               claude_permission_mode: args.claude_permission_mode,
             });

@@ -68,6 +68,12 @@ export interface RouterConfig {
   notify_on_held: boolean;
   /** Fire an OS notification when an external session is woken or falls back to notify */
   notify_on_external_wake: boolean;
+  /** Play a Tier-1 notification sound on owner gates & delivery failures (silent for routine wakes) */
+  notify_sound: boolean;
+  /** Gently re-nudge once if a held approval remains unreviewed after N minutes (0 = disabled) */
+  notify_renudge_minutes: number;
+  /** Loopback port for the Push Router's persistent standalone UI & tray status server (0 = disabled) */
+  ui_port: number;
   /** How to wake Claude Code sessions: 'bg' (claude --bg --resume) or 'print' (claude -p --resume) */
   claude_wake_mode: ClaudeWakeMode;
   /** Permission mode passed when claude_wake_mode === 'print' (never bypasses permissions) */

@@ -87,10 +87,28 @@ async function main(): Promise<void> {
         "codex",
       );
       const agyOutput = buildHookOutput(result, bus.getConfig());
-      const additionalContext = (agyOutput.injectSteps ?? [])
+      const parts = (agyOutput.injectSteps ?? [])
         .map((step) => step.systemMessage.systemMessage)
-        .filter((text) => text.trim().length > 0)
-        .join("\n\n");
+        .filter((text) => text.trim().length > 0);
+
+      // Metadata-only attention hint if any owner approval is held for this project
+      if (hookEventName === "UserPromptSubmit") {
+        const heldForProject = bus.listHeldSummaries(result.session.project_alias, 20);
+        if (heldForProject.length > 0) {
+          const summary = heldForProject
+            .slice(0, 3)
+            .map(
+              (h) =>
+                `${h.id} (${h.from_project}->${h.to_project}: ${h.hold_reason})`,
+            )
+            .join(", ");
+          parts.push(
+            `[AgentMesh Attention] ${heldForProject.length} message(s) awaiting human owner approval: ${summary}. Inform the user they can review/approve in AgentMesh Inbox or run \`agent-mesh-messenger ui\`.`,
+          );
+        }
+      }
+
+      const additionalContext = parts.join("\n\n");
       if (!additionalContext) {
         process.stdout.write("{}\n");
         return;

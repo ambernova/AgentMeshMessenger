@@ -102,6 +102,9 @@ interface RouterExternalConfig {
   external_push_mode: "passive" | "notify" | "wake";
   notify_on_held: boolean;
   notify_on_external_wake: boolean;
+  notify_sound?: boolean;
+  notify_renudge_minutes?: number;
+  ui_port?: number;
   claude_wake_mode: "bg" | "print";
   claude_permission_mode: string;
 }
@@ -236,7 +239,16 @@ const state = {
   composeOpen: false,
   busy: false,
   canUpdateContext: false,
-  toast: null as { text: string; isError?: boolean; undoMsgId?: string } | null,
+  seenHeldIdsInitialized: false,
+  seenHeldIds: new Set<string>(),
+  toast: null as {
+    text: string;
+    isError?: boolean;
+    isWarn?: boolean;
+    undoMsgId?: string;
+    reviewMsgId?: string;
+    reviewThreadId?: string;
+  } | null,
 };
 
 let toastTimer: number | null = null;
@@ -255,7 +267,70 @@ let standaloneTheme: "light" | "dark" =
     ? "dark"
     : "light";
 
-const app = new App({ name: "agy-messenger-inbox", version: "0.1.0" }, {});
+const app = new App(
+  { name: "agy-messenger-inbox", version: "0.4.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+);
+
+function playAttentionChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const playTone = (freq: number, startOffset: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.06, now + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + dur + 0.02);
+    };
+    playTone(659.25, 0, 0.14);
+    playTone(880, 0.12, 0.22);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 600);
+  } catch {
+    // Best-effort audio chime (blocked by autoplay policy until user interacts)
+  }
+}
+
+function updateDocumentAttentionBadge(heldCount: number, unreadCount: number): void {
+  if (!isStandaloneMode || typeof document === "undefined") return;
+  if (heldCount > 0) {
+    document.title = `(${heldCount}!) Approvals · AgentMeshMessenger`;
+  } else if (unreadCount > 0) {
+    document.title = `(${unreadCount}) AgentMeshMessenger`;
+  } else {
+    document.title = "AgentMeshMessenger";
+  }
+
+  const badgeDot =
+    heldCount > 0
+      ? `<circle cx="25" cy="7" r="6" fill="#f59e0b" stroke="#0f1419" stroke-width="2"/>`
+      : unreadCount > 0
+        ? `<circle cx="25" cy="7" r="5" fill="#38bdf8" stroke="#0f1419" stroke-width="2"/>`
+        : "";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="55%" stop-color="#6366f1"/><stop offset="100%" stop-color="#a855f7"/></linearGradient></defs><rect width="32" height="32" rx="7" fill="url(#g)"/><text x="16" y="21" text-anchor="middle" fill="#fff" font-family="system-ui,sans-serif" font-weight="700" font-size="13">AM</text>${badgeDot}</svg>`;
+  const href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "icon";
+    document.head.appendChild(link);
+  }
+  if (link.href !== href) {
+    link.href = href;
+  }
+}
 
 function esc(value: unknown): string {
   return String(value ?? "")
@@ -431,8 +506,13 @@ async function handleExportAnalytics(format: "csv" | "json"): Promise<void> {
   }
 }
 
-function showToast(text: string, isError = false, undoMsgId?: string): void {
-  state.toast = { text, isError, undoMsgId };
+function showToast(
+  text: string,
+  isError = false,
+  undoMsgId?: string,
+  extra?: { isWarn?: boolean; reviewMsgId?: string; reviewThreadId?: string },
+): void {
+  state.toast = { text, isError, undoMsgId, ...extra };
   render();
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(
@@ -440,7 +520,7 @@ function showToast(text: string, isError = false, undoMsgId?: string): void {
       state.toast = null;
       render();
     },
-    undoMsgId ? 9000 : 3500,
+    undoMsgId || extra?.reviewMsgId ? 9500 : 3500,
   );
 }
 
@@ -514,6 +594,35 @@ async function refreshAll(silent = false): Promise<void> {
   try {
     const snap = await callAppTool<SnapshotPayload>("app_get_inbox_snapshot", {});
     state.snapshot = snap;
+
+    // Detect newly arrived held approvals on live background refreshes for instant growl alert
+    const currentHeldIds = new Set(snap.held_messages.map((h) => h.message.id));
+    if (!state.seenHeldIdsInitialized) {
+      state.seenHeldIds = currentHeldIds;
+      state.seenHeldIdsInitialized = true;
+    } else {
+      const newlyHeld = snap.held_messages.filter(
+        (h) => !state.seenHeldIds.has(h.message.id),
+      );
+      state.seenHeldIds = currentHeldIds;
+      if (newlyHeld.length > 0) {
+        const first = newlyHeld[0]!;
+        const reason = first.delivery.hold_reason ?? first.message.status;
+        showToast(
+          `Attention needed: ${first.message.id} (${first.message.from_project} → ${first.message.to_project} · ${reason})`,
+          false,
+          undefined,
+          {
+            isWarn: true,
+            reviewMsgId: first.message.id,
+            reviewThreadId: first.message.thread_id,
+          },
+        );
+        if (snap.router?.notify_sound !== false) {
+          playAttentionChime();
+        }
+      }
+    }
 
     const visibleThreads = getFilteredThreads();
     if (
@@ -1743,6 +1852,20 @@ function renderSessionsTab(): string {
               <input type="checkbox" id="chk-notify-wake" ${routerCfg.notify_on_external_wake ? "checked" : ""} />
               <span>OS Alert when External Session Wakes</span>
             </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="chk-notify-sound" ${routerCfg.notify_sound !== false ? "checked" : ""} />
+              <span>Sound on Owner Gates</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px">
+              <span>Re-nudge:</span>
+              <select id="sel-notify-renudge" style="font-size:11.5px;padding:2px 6px">
+                <option value="0" ${(routerCfg.notify_renudge_minutes ?? 15) === 0 ? "selected" : ""}>Off</option>
+                <option value="10" ${(routerCfg.notify_renudge_minutes ?? 15) === 10 ? "selected" : ""}>After 10m</option>
+                <option value="15" ${(routerCfg.notify_renudge_minutes ?? 15) === 15 ? "selected" : ""}>After 15m</option>
+                <option value="30" ${(routerCfg.notify_renudge_minutes ?? 15) === 30 ? "selected" : ""}>After 30m</option>
+                <option value="60" ${(routerCfg.notify_renudge_minutes ?? 15) === 60 ? "selected" : ""}>After 60m</option>
+              </select>
+            </label>
             <label style="display:inline-flex;align-items:center;gap:6px">
               <span>Claude Wake:</span>
               <select id="sel-claude-wake-mode" style="font-size:11.5px;padding:2px 6px">
@@ -2026,6 +2149,24 @@ function render(): void {
     .reduce((sum, t) => sum + t.unread_count, 0);
   const sessionCount = state.snapshot?.sessions.length ?? 0;
 
+  updateDocumentAttentionBadge(heldCount, unreadCount);
+
+  const firstHeld = state.snapshot?.held_messages[0] ?? null;
+  const attentionBannerHtml =
+    heldCount > 0 && state.tab !== "approvals" && firstHeld
+      ? `<div class="attention-banner" role="alert">
+          <div class="attention-banner-text">
+            <span class="attention-dot"></span>
+            <strong>${heldCount} approval${heldCount === 1 ? "" : "s"} awaiting review</strong>
+            <span class="mono">${esc(firstHeld.message.id)}</span>
+            <span>${esc(firstHeld.message.from_project)} &rarr; ${esc(firstHeld.message.to_project)}</span>
+            <span class="badge state-held_owner">${esc(firstHeld.delivery.hold_reason ?? firstHeld.message.status)}</span>
+            ${heldCount > 1 ? `<span style="color:var(--fg-2)">+${heldCount - 1} more</span>` : ""}
+          </div>
+          <button class="btn btn-sm btn-warn" data-review-approval-msg="${esc(firstHeld.message.id)}" data-review-approval-thread="${esc(firstHeld.message.thread_id)}">Review Now &rarr;</button>
+        </div>`
+      : "";
+
   let tabBody = "";
   if (!state.snapshot) {
     tabBody = `<div class="empty">Loading AgentMeshMessenger state...</div>`;
@@ -2085,12 +2226,14 @@ function render(): void {
         Audit &amp; Storage
       </button>
     </div>
+    ${attentionBannerHtml}
     <div class="main">${tabBody}</div>
     ${renderComposeModal()}
     ${
       state.toast
-        ? `<div class="toast ${state.toast.isError ? "error" : ""}">
+        ? `<div class="toast ${state.toast.isError ? "error" : ""} ${state.toast.isWarn ? "warn" : ""}">
             <span>${esc(state.toast.text)}</span>
+            ${state.toast.reviewMsgId && state.toast.reviewThreadId ? ` <button class="btn btn-sm btn-warn" style="margin-left:8px" data-review-approval-msg="${esc(state.toast.reviewMsgId)}" data-review-approval-thread="${esc(state.toast.reviewThreadId)}">Review</button>` : ""}
             ${state.toast.undoMsgId ? ` <button class="btn btn-sm btn-danger" style="margin-left:8px" data-cancel-delayed="${esc(state.toast.undoMsgId)}">Undo</button>` : ""}
           </div>`
         : ""
@@ -2309,6 +2452,20 @@ function bindEvents(): void {
       }
     }
     render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-review-approval-msg]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const msgId = el.dataset.reviewApprovalMsg;
+      const threadId = el.dataset.reviewApprovalThread;
+      state.tab = "approvals";
+      state.toast = null;
+      if (msgId && threadId) {
+        void selectApproval(msgId, threadId, false);
+        return;
+      }
+      render();
+    });
   });
 
   document.querySelectorAll<HTMLElement>("[data-select-approval-msg]").forEach((el) => {
@@ -2613,6 +2770,36 @@ function bindEvents(): void {
     })();
   });
 
+  document.getElementById("chk-notify-sound")?.addEventListener("change", (ev) => {
+    const checked = (ev.target as HTMLInputElement).checked;
+    void (async () => {
+      try {
+        await callAppTool("app_set_external_push_config", { notify_sound: checked });
+        showToast(`Owner-gate sound ${checked ? "enabled" : "disabled"}.`);
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+
+  document.getElementById("sel-notify-renudge")?.addEventListener("change", (ev) => {
+    const mins = Number((ev.target as HTMLSelectElement).value);
+    void (async () => {
+      try {
+        await callAppTool("app_set_external_push_config", { notify_renudge_minutes: mins });
+        showToast(
+          mins > 0
+            ? `Held-approval reminder set to ${mins}m.`
+            : "Held-approval reminder disabled.",
+        );
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+
   document.getElementById("sel-claude-wake-mode")?.addEventListener("change", (ev) => {
     const mode = (ev.target as HTMLSelectElement).value as "bg" | "print";
     void (async () => {
@@ -2741,6 +2928,33 @@ function isUserTyping(): boolean {
 
 async function boot(): Promise<void> {
   if (isStandaloneMode) {
+    // Support deep-links from OS growls & Menu Bar tray (e.g., ?tab=approvals&msg=MSG-0147)
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      const qTab = qs.get("tab") as ActiveTab | null;
+      const qMsg = qs.get("msg");
+      const qThread = qs.get("thread");
+      const qProject = qs.get("project");
+      if (qProject) {
+        state.projectFilter = qProject;
+        state.analyticsProjectFilter = qProject;
+      }
+      if (qTab && ["inbox", "approvals", "sessions", "analytics", "audit"].includes(qTab)) {
+        state.tab = qTab;
+      }
+      if (qMsg) {
+        state.selectedApprovalMsgId = qMsg;
+        state.pendingScrollToHeldApproval = true;
+        if (!qTab) state.tab = "approvals";
+      }
+      if (qThread) {
+        state.selectedThreadId = qThread;
+        state.datePreset = "ALL";
+      }
+    } catch {
+      // Ignore malformed query strings
+    }
+
     applyDocumentTheme(standaloneTheme);
     const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
     mq?.addEventListener?.("change", (ev) => {

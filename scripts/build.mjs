@@ -115,6 +115,10 @@ function copyBinFiles(destBinDir, binFiles) {
   if (existsSync(inboxHtmlSrc)) {
     cpSync(inboxHtmlSrc, join(destBinDir, "inbox.html"), { force: true });
   }
+  const macosTraySrc = join(rootDir, "native", "macos", "AgentMeshTray.swift");
+  if (existsSync(macosTraySrc)) {
+    cpSync(macosTraySrc, join(destBinDir, "AgentMeshTray.swift"), { force: true });
+  }
   // Expose both `agent-mesh-messenger` and backward-compatible `agy-messenger` executables
   const cliSrc = join(distDir, "cli.mjs");
   if (existsSync(cliSrc)) {

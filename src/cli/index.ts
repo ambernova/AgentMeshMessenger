@@ -19,6 +19,13 @@ import { LiveAntigravityClient } from "../router/client.js";
 import { PushRouterEngine } from "../router/engine.js";
 import { formatDoctorReport, runDoctorReport } from "./doctor.js";
 import { formatTerminalAnalytics } from "./stats.js";
+import {
+  getTrayStatusSummary,
+  installMacosTray,
+  startMacosTray,
+  stopMacosTray,
+  uninstallMacosTray,
+} from "./tray.js";
 import { startStandaloneUiServer } from "./ui-server.js";
 
 interface ParsedArgs {
@@ -90,9 +97,11 @@ Commands:
   stats [--today|--week|--month|--all] [--since <ISO>] [--until <ISO>] [--project <alias>] [--no-archived] [--export <csv|json>]
                                       Show workflow analytics, latency breakdown & bars in terminal
   ui [--port <port>] [--no-open]      Launch local loopback web UI (127.0.0.1) for Inbox & Analytics
-  setup-client <claude|claude-desktop|codex|cursor|mcp> [--cwd <dir>] [--role <role>]
-                                      Print locked-down agent-only MCP config snippet for external AI clients
-  external-push <passive|notify|wake|inherit> [--project <alias>] [--notify-held on|off] [--notify-wake on|off] [--claude-mode bg|print]
+  tray <install|start|stop|uninstall|status> [--no-login]
+                                      Manage macOS Menu Bar attention indicator & clickable growls
+  setup-client <claude|claude-desktop|codex|cursor|mcp> [--cwd <dir>] [--role <role>] [--enable-ui]
+                                      Print MCP config snippet (Claude Desktop enables SEP-1865 side-panel UI)
+  external-push <passive|notify|wake|inherit> [--project <alias>] [--notify-held on|off] [--notify-wake on|off] [--sound on|off] [--renudge <min>] [--ui-port <port>] [--claude-mode bg|print]
                                       Configure autonomous external wake (Claude Code / Codex) & OS notifications
   export [--thread <ID>] [--output <dir>] [--channel <ch>]
                                       Export messages to append-only Markdown files
@@ -332,6 +341,15 @@ function runInstallSidecar(
   cpSync(routerSrc, routerDest, { force: true });
   chmodSync(routerDest, 0o755);
 
+  const inboxHtmlSrc = [
+    join(dirname(routerSrc), "inbox.html"),
+    join(scriptDir, "inbox.html"),
+    resolve(scriptDir, "..", "dist", "inbox.html"),
+  ].find((p) => existsSync(p));
+  if (inboxHtmlSrc) {
+    cpSync(inboxHtmlSrc, join(sidecarDir, "inbox.html"), { force: true });
+  }
+
   const paths = getMessengerPaths(dataDir);
   const sidecarManifest = {
     command: "node",
@@ -454,6 +472,32 @@ async function runUiServer(
     }
   }
 
+  const paths = getMessengerPaths(dataDir);
+  const uiMetaPath = join(paths.homeDir, "router-ui.json");
+  let wroteUiMeta = false;
+  if (!existsSync(uiMetaPath)) {
+    try {
+      writeFileSync(
+        uiMetaPath,
+        `${JSON.stringify(
+          {
+            url: handle.url,
+            port: handle.port,
+            token: handle.token,
+            pid: process.pid,
+            started_at: new Date().toISOString(),
+          },
+          null,
+          2,
+        )}\n`,
+        { encoding: "utf8", mode: 0o600 },
+      );
+      wroteUiMeta = true;
+    } catch {
+      // Non-fatal
+    }
+  }
+
   if (asJson) {
     console.log(JSON.stringify({ url: handle.url, port: handle.port }));
   } else {
@@ -468,6 +512,13 @@ async function runUiServer(
 
   await new Promise<void>((resolveStop) => {
     const shutdown = () => {
+      if (wroteUiMeta) {
+        try {
+          rmSync(uiMetaPath, { force: true });
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
       void handle.close().finally(() => resolveStop());
     };
     process.once("SIGINT", shutdown);
@@ -535,6 +586,10 @@ function runSetupClient(
   if (dataDir) {
     serverArgs.push("--data-dir", resolve(expandTilde(dataDir)));
   }
+  if (flags["enable-ui"]) {
+    serverArgs.push("--enable-ui");
+  }
+  const hasUiEnabled = normalizedClient === "claude-desktop" || Boolean(flags["enable-ui"]);
 
   // GUI desktop apps launched from Finder/Start Menu may lack Homebrew/nvm PATH;
   // use the absolute node executable path for claude-desktop.
@@ -565,7 +620,8 @@ function runSetupClient(
           client: normalizedClient,
           command: nodeCommand,
           args: serverArgs,
-          agent_only: true,
+          agent_only: !hasUiEnabled,
+          ui_enabled: hasUiEnabled,
           ...(normalizedClient === "claude-code"
             ? { hook_command: `node ${claudeHookPath}` }
             : {}),
@@ -589,7 +645,9 @@ function runSetupClient(
   }
 
   console.log(
-    `Setup snippet for ${normalizedClient} (locked-down --agent-only mode, no owner app_* tools):\n`,
+    hasUiEnabled
+      ? `Setup snippet for ${normalizedClient} (SEP-1865 MCP App UI enabled — supports inline, side-panel & fullscreen Inbox):\n`
+      : `Setup snippet for ${normalizedClient} (locked-down --agent-only mode, no owner app_* tools):\n`,
   );
   if (normalizedClient === "claude-desktop") {
     console.log(
@@ -727,6 +785,78 @@ async function main(): Promise<void> {
     if (command === "ui") {
       await runUiServer(flags, dataDir, asJson);
       return;
+    }
+
+    if (command === "tray") {
+      const action = (positionals[0] ?? "status").toLowerCase();
+      if (action === "install") {
+        const res = installMacosTray({
+          dataDir,
+          enableLaunchAgent: !Boolean(flags["no-login"]),
+          startNow: !Boolean(flags["no-start"]),
+        });
+        if (asJson) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(`Built macOS Menu Bar companion: ${res.appBundleDir}`);
+          if (res.launchAgentPath) {
+            console.log(`Login LaunchAgent installed:   ${res.launchAgentPath}`);
+          }
+          console.log(
+            res.started
+              ? "AgentMesh Tray started — look for `AM` in your macOS menu bar."
+              : "Run `agent-mesh-messenger tray start` to launch it.",
+          );
+        }
+        return;
+      }
+      if (action === "start") {
+        startMacosTray(dataDir);
+        const status = getTrayStatusSummary(dataDir);
+        console.log(
+          asJson
+            ? JSON.stringify(status, null, 2)
+            : "AgentMesh Tray started — look for `AM` in your macOS menu bar.",
+        );
+        return;
+      }
+      if (action === "stop") {
+        const stopped = stopMacosTray();
+        console.log(
+          asJson
+            ? JSON.stringify({ stopped }, null, 2)
+            : stopped
+              ? "Stopped AgentMesh Tray."
+              : "AgentMesh Tray was not running.",
+        );
+        return;
+      }
+      if (action === "uninstall") {
+        uninstallMacosTray(dataDir);
+        console.log(
+          asJson
+            ? JSON.stringify({ uninstalled: true }, null, 2)
+            : "Uninstalled AgentMesh Tray and removed LaunchAgent.",
+        );
+        return;
+      }
+      if (action === "status") {
+        const status = getTrayStatusSummary(dataDir);
+        if (asJson) {
+          console.log(JSON.stringify(status, null, 2));
+        } else {
+          console.log("AgentMesh Menu Bar Tray status:");
+          console.log(`  Platform:          ${status.platform}`);
+          console.log(`  Installed:         ${status.installed ? "yes" : "no"} (${status.app_bundle})`);
+          console.log(`  Running:           ${status.running ? "yes" : "no"}`);
+          console.log(`  Router UI server:  ${status.router_ui_active ? status.router_ui_url : "offline"}`);
+        }
+        return;
+      }
+      throw new BusError(
+        "INVALID_INPUT",
+        "Usage: agent-mesh-messenger tray <install|start|stop|uninstall|status> [--no-login]",
+      );
     }
 
     if (command === "setup-client") {
@@ -1058,6 +1188,9 @@ async function main(): Promise<void> {
           const project = getStringFlag(flags, "project");
           const notifyHeldFlag = getStringFlag(flags, "notify-held");
           const notifyWakeFlag = getStringFlag(flags, "notify-wake");
+          const soundFlag = getStringFlag(flags, "sound");
+          const renudgeFlag = getStringFlag(flags, "renudge");
+          const uiPortFlag = getStringFlag(flags, "ui-port");
           const claudeModeFlag = getStringFlag(flags, "claude-mode");
 
           if (
@@ -1099,6 +1232,14 @@ async function main(): Promise<void> {
                 notifyWakeFlag !== undefined
                   ? notifyWakeFlag === "on" || notifyWakeFlag === "true"
                   : undefined,
+              notify_sound:
+                soundFlag !== undefined
+                  ? soundFlag === "on" || soundFlag === "true"
+                  : undefined,
+              notify_renudge_minutes:
+                renudgeFlag !== undefined ? Number(renudgeFlag) : undefined,
+              ui_port:
+                uiPortFlag !== undefined ? Number(uiPortFlag) : undefined,
               claude_wake_mode: claudeModeFlag as "bg" | "print" | undefined,
             });
           }
@@ -1111,6 +1252,9 @@ async function main(): Promise<void> {
             console.log(`  Claude wake mode:          ${cfg.router.claude_wake_mode} (permission: ${cfg.router.claude_permission_mode})`);
             console.log(`  Notify on held gates:      ${cfg.router.notify_on_held ? "ON" : "OFF"}`);
             console.log(`  Notify on external wake:   ${cfg.router.notify_on_external_wake ? "ON" : "OFF"}`);
+            console.log(`  Tier-1 alert sound:        ${cfg.router.notify_sound ? "ON" : "OFF"}`);
+            console.log(`  Held approval re-nudge:    ${cfg.router.notify_renudge_minutes > 0 ? `${cfg.router.notify_renudge_minutes}m` : "OFF"}`);
+            console.log(`  Router UI/tray port:       ${cfg.router.ui_port > 0 ? `127.0.0.1:${cfg.router.ui_port}` : "OFF"}`);
             if (project) {
               console.log(
                 `  Project '${project}' override: ${cfg.projects[project]?.external_push_mode ?? "inherit"}`,
