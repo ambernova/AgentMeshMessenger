@@ -370,4 +370,59 @@ describe("v0.4.0: Autonomous External Wake (Claude Code & Codex), Stop Idle Hook
     })) as { projects: Record<string, { external_push_mode?: string }> };
     assert.equal(res2.projects["repo-claude"]?.external_push_mode, undefined);
   });
+
+  it("enriches thread summaries, thread detail, inbox, and search results with sender/receiver client_type and session titles", () => {
+    const home = makeTempHome();
+    const bus = new MessageBus(home);
+    try {
+      bus.registerOrTouchSession({
+        conversation_id: "codex-01a2b02a-1962-7393-820b-4f30fdee7264",
+        workspace_paths: ["/ws/repo-codex"],
+        cwd: "/ws/repo-codex",
+        client_type: "codex",
+        title: "Codex (Protostar)",
+      });
+      bus.registerOrTouchSession({
+        conversation_id: "claude-d18d31c6-0e14-4474-bfbe-99c18a9c0046",
+        workspace_paths: ["/ws/repo-claude"],
+        cwd: "/ws/repo-claude",
+        client_type: "claude-code",
+        title: "Claude Code (Auth Engine)",
+      });
+
+      const sent = bus.sendMessage({
+        conversation_id: "codex-01a2b02a-1962-7393-820b-4f30fdee7264",
+        to_project: "repo-claude",
+        topic: "endpoint-display-test",
+        body: "Verifying agent and session title metadata.",
+        status: "OPEN",
+      });
+
+      const summaries = bus.listThreadSummaries(10);
+      assert.equal(summaries[0]!.latest_from_client, "codex");
+      assert.equal(summaries[0]!.latest_from_title, "Codex (Protostar)");
+      assert.equal(summaries[0]!.latest_to_client, "claude-code");
+      assert.equal(summaries[0]!.latest_to_title, "Claude Code (Auth Engine)");
+
+      const detail = bus.readThread({
+        thread_or_msg_id: sent.message.thread_id,
+        is_owner: true,
+      });
+      assert.equal(detail.messages[0]!.from_client_type, "codex");
+      assert.equal(detail.messages[0]!.from_session_title, "Codex (Protostar)");
+      assert.equal(detail.messages[0]!.to_client_type, "claude-code");
+      assert.equal(detail.messages[0]!.to_session_title, "Claude Code (Auth Engine)");
+
+      const search = bus.searchMessages({
+        query: "metadata",
+        is_owner: true,
+      });
+      assert.equal(search.count, 1);
+      assert.equal(search.results[0]!.from_client_type, "codex");
+      assert.equal(search.results[0]!.to_client_type, "claude-code");
+      assert.equal(search.results[0]!.to_session_title, "Claude Code (Auth Engine)");
+    } finally {
+      bus.close();
+    }
+  });
 });

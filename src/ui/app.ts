@@ -26,6 +26,10 @@ interface ThreadSummary {
   latest_message_id: string;
   latest_from: string;
   latest_to: string;
+  latest_from_client?: string | null;
+  latest_from_title?: string | null;
+  latest_to_client?: string | null;
+  latest_to_title?: string | null;
   latest_status: string;
   latest_delivery_state: string;
   latest_preview: string;
@@ -65,12 +69,17 @@ interface MessageWithDelivery {
   message: MessageRecord;
   delivery: DeliveryRecord;
   mirror_path: string | null;
+  from_client_type?: string | null;
+  from_session_title?: string | null;
+  to_client_type?: string | null;
+  to_session_title?: string | null;
 }
 
 interface SessionWithState {
   conversation_id: string;
   project_alias: string;
   client_type?: string;
+  cwd?: string;
   title: string | null;
   role: string | null;
   topics: string[];
@@ -171,6 +180,10 @@ interface SearchResultItemPayload {
   topic: string;
   from_project: string;
   to_project: string;
+  from_client_type?: string | null;
+  from_session_title?: string | null;
+  to_client_type?: string | null;
+  to_session_title?: string | null;
   status: string;
   delivery_state: string;
   hold_reason: string | null;
@@ -764,6 +777,62 @@ function getProjectOptions(): string[] {
   return Array.from(set).sort();
 }
 
+function shortAgentLabel(clientType: string | null | undefined): string {
+  if (!clientType) return "";
+  switch (clientType) {
+    case "antigravity":
+      return "agy";
+    case "claude-code":
+      return "claude";
+    case "claude-desktop":
+      return "claude-desktop";
+    case "codex":
+      return "codex";
+    case "cursor":
+      return "cursor";
+    case "owner":
+      return "owner";
+    default:
+      return clientType;
+  }
+}
+
+function formatEndpointHtml(
+  project: string,
+  clientType: string | null | undefined,
+  sessionTitle?: string | null,
+): string {
+  const agent = shortAgentLabel(clientType);
+  const titleAttr = sessionTitle ? ` title="${esc(sessionTitle)}"` : "";
+  const agentHtml = agent
+    ? ` <span class="agent-tag">(${esc(agent)})</span>`
+    : "";
+  return `<span${titleAttr}><b>${esc(project)}</b>${agentHtml}</span>`;
+}
+
+function formatSessionTitlesLine(
+  fromTitle: string | null | undefined,
+  toTitle: string | null | undefined,
+): string {
+  const f = fromTitle?.trim() || "";
+  const t = toTitle?.trim() || "";
+  if (!f && !t) return "";
+  return `<div class="session-route-sub">${esc(f || "—")} &rarr; ${esc(t || "—")}</div>`;
+}
+
+function fallbackSessionTitle(s: SessionWithState): string {
+  if (s.title && s.title.trim()) return s.title.trim();
+  if (s.cwd) {
+    const parts = s.cwd.replace(/\\/g, "/").split("/").filter(Boolean);
+    const leaf = parts[parts.length - 1];
+    if (leaf) {
+      const agent = shortAgentLabel(s.client_type || "antigravity");
+      return `${agent || "session"} (${leaf})`;
+    }
+  }
+  return "Untitled";
+}
+
 function renderSearchSnippet(raw: string): string {
   return esc(raw).replace(/«([^»]+)»/g, '<mark class="search-hl">$1</mark>');
 }
@@ -869,11 +938,12 @@ function renderInboxTab(): string {
                   <div class="thread-meta">
                     <span class="mono">${esc(r.message_id)}</span>
                     <span>&middot;</span>
-                    <span>${esc(r.from_project)} &rarr; ${esc(r.to_project)}</span>
+                    <span>${formatEndpointHtml(r.from_project, r.from_client_type, r.from_session_title)} &rarr; ${formatEndpointHtml(r.to_project, r.to_client_type, r.to_session_title)}</span>
                     ${r.delivery_state === "held_owner" ? `<span class="badge state-held_owner">HELD</span>` : ""}
                     ${r.archived_at ? `<span class="badge">ARCHIVED</span>` : ""}
                     <span style="margin-left:auto">${esc(relTime(r.created_at))}</span>
                   </div>
+                  ${formatSessionTitlesLine(r.from_session_title, r.to_session_title)}
                   <div class="thread-preview">${renderSearchSnippet(r.snippet)}</div>
                 </div>
               `;
@@ -898,7 +968,7 @@ function renderInboxTab(): string {
                   <span class="badge status-${esc(t.latest_status)}">${esc(t.latest_status)}</span>
                 </div>
                 <div class="thread-meta">
-                  <span>${esc(t.latest_from)} &rarr; ${esc(t.latest_to)}</span>
+                  <span>${formatEndpointHtml(t.latest_from, t.latest_from_client, t.latest_from_title)} &rarr; ${formatEndpointHtml(t.latest_to, t.latest_to_client, t.latest_to_title)}</span>
                   <span>&middot;</span>
                   <span class="mono">${t.message_count} msg${t.message_count === 1 ? "" : "s"}</span>
                   <span>&middot;</span>
@@ -907,6 +977,7 @@ function renderInboxTab(): string {
                   ${t.unread_count > 0 ? `<span class="badge state-pending">${t.unread_count} unread</span>` : ""}
                   <span style="margin-left:auto">${esc(relTime(t.updated_at))}</span>
                 </div>
+                ${formatSessionTitlesLine(t.latest_from_title, t.latest_to_title)}
                 <div class="thread-preview">${esc(t.latest_preview)}</div>
               </div>
             `;
@@ -935,17 +1006,20 @@ function renderInboxTab(): string {
         return `
           <div class="msg-card ${isHeld ? "held" : ""}">
             <div class="msg-head">
-              <div class="msg-route">
-                <span class="mono">${esc(m.id)}</span>
-                <span>${esc(m.from_project)} &rarr; ${esc(m.to_project)}</span>
-                <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
-                ${
-                  isCancelled
-                    ? `<span class="badge state-failed">CANCELLED</span>`
-                    : `<span class="badge state-${esc(d.state)}">${esc(d.state)}</span>`
-                }
-                ${remainingSec > 0 ? `<span class="badge state-held_owner">sending in ${remainingSec}s</span>` : ""}
-                ${d.hold_reason && !isCancelled ? `<span class="badge state-held_owner">${esc(d.hold_reason)}</span>` : ""}
+              <div>
+                <div class="msg-route">
+                  <span class="mono">${esc(m.id)}</span>
+                  <span>${formatEndpointHtml(m.from_project, item.from_client_type, item.from_session_title)} &rarr; ${formatEndpointHtml(m.to_project, item.to_client_type, item.to_session_title)}</span>
+                  <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
+                  ${
+                    isCancelled
+                      ? `<span class="badge state-failed">CANCELLED</span>`
+                      : `<span class="badge state-${esc(d.state)}">${esc(d.state)}</span>`
+                  }
+                  ${remainingSec > 0 ? `<span class="badge state-held_owner">sending in ${remainingSec}s</span>` : ""}
+                  ${d.hold_reason && !isCancelled ? `<span class="badge state-held_owner">${esc(d.hold_reason)}</span>` : ""}
+                </div>
+                ${formatSessionTitlesLine(item.from_session_title, item.to_session_title)}
               </div>
               <span class="mono" style="color:var(--fg-2)">hop ${m.hop_count} &middot; ${esc(relTime(m.created_at))}</span>
             </div>
@@ -1141,11 +1215,14 @@ function renderApprovalsTab(): string {
       return `
         <div class="msg-card held">
           <div class="msg-head">
-            <div class="msg-route">
-              <span class="mono">${esc(m.id)}</span>
-              <span>${esc(m.from_project)} &rarr; ${esc(m.to_project)}</span>
-              <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
-              <span class="badge state-held_owner">${esc(d.hold_reason ?? "NEEDS_OWNER")}</span>
+            <div>
+              <div class="msg-route">
+                <span class="mono">${esc(m.id)}</span>
+                <span>${formatEndpointHtml(m.from_project, item.from_client_type, item.from_session_title)} &rarr; ${formatEndpointHtml(m.to_project, item.to_client_type, item.to_session_title)}</span>
+                <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
+                <span class="badge state-held_owner">${esc(d.hold_reason ?? "NEEDS_OWNER")}</span>
+              </div>
+              ${formatSessionTitlesLine(item.from_session_title, item.to_session_title)}
             </div>
             <span class="mono" style="color:var(--fg-2)">${esc(m.thread_id)} &middot; ${esc(relTime(m.created_at))}</span>
           </div>
@@ -1260,29 +1337,35 @@ function renderSessionsTab(): string {
                       : clientType === "cursor"
                         ? "Cursor"
                         : clientType.toUpperCase();
-            const dotClass = isExternal
-              ? "idle"
-              : s.run_state === "RUN_STATE_IDLE"
+            const dotClass =
+              s.run_state === "RUN_STATE_IDLE"
                 ? "idle"
                 : s.run_state === "RUN_STATE_RUNNING" ||
                     s.run_state === "RUN_STATE_CANCELLING"
                   ? "running"
-                  : "offline";
-            const stateLabel = isExternal
-              ? "EXTERNAL"
-              : s.run_state === "RUN_STATE_IDLE"
+                  : isExternal
+                    ? "idle"
+                    : "offline";
+            const stateLabel =
+              s.run_state === "RUN_STATE_IDLE"
                 ? "IDLE"
                 : s.run_state === "RUN_STATE_RUNNING"
                   ? "RUNNING"
-                  : s.run_state === "NOT_FOUND"
-                    ? "CLOSED"
-                    : "UNKNOWN";
+                  : isExternal
+                    ? "READY"
+                    : s.run_state === "NOT_FOUND"
+                      ? "CLOSED"
+                      : "UNKNOWN";
+            const displayTitle = fallbackSessionTitle(s);
             return `
               <tr>
-                <td><b>${esc(s.project_alias)}</b></td>
+                <td>
+                  <b>${esc(s.project_alias)}</b>
+                  <span class="agent-tag">(${esc(shortAgentLabel(clientType))})</span>
+                </td>
                 <td>
                   <span class="badge ${isExternal ? "status-PROPOSED" : ""}" style="margin-right:6px">${esc(clientLabel)}</span>
-                  ${s.title ? esc(s.title) : `<span style="color:var(--fg-3)">Untitled</span>`}
+                  ${esc(displayTitle)}
                 </td>
                 <td><span class="dot ${dotClass}"></span><span class="mono">${stateLabel}</span></td>
                 <td>${s.role ? `<span class="badge">${esc(s.role)}</span>` : `<span style="color:var(--fg-3)">-</span>`}</td>

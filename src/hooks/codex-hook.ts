@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { MessageBus } from "../core/bus.js";
 import { buildHookOutput, readStdinJson } from "./format.js";
 
@@ -49,6 +50,7 @@ async function main(): Promise<void> {
       : `codex-${rawSessionId}`;
 
     const bus = new MessageBus(dataDir);
+    const defaultTitle = cwd ? `Codex (${basename(cwd)})` : "Codex";
     try {
       // Stop hook: mark Codex session IDLE so the Push Router can safely queue/resume it
       if (hookEventName === "Stop" || hookEventName === "SessionEnd") {
@@ -57,6 +59,7 @@ async function main(): Promise<void> {
           workspace_paths: cwd ? [cwd] : [],
           cwd,
           client_type: "codex",
+          title: defaultTitle,
           live_run_state: "RUN_STATE_IDLE",
         });
         process.stdout.write("{}\n");
@@ -72,6 +75,7 @@ async function main(): Promise<void> {
         workspace_paths: cwd ? [cwd] : [],
         cwd,
         client_type: "codex",
+        title: defaultTitle,
         live_run_state: liveState,
       });
 

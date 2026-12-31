@@ -229,6 +229,10 @@ export interface ThreadSummary {
   latest_message_id: string;
   latest_from: string;
   latest_to: string;
+  latest_from_client?: string | null;
+  latest_from_title?: string | null;
+  latest_to_client?: string | null;
+  latest_to_title?: string | null;
   latest_status: MessageStatus;
   latest_delivery_state: DeliveryState;
   latest_preview: string;
@@ -309,6 +313,10 @@ interface JoinedMessageRow {
   d_created_at: string;
   d_updated_at: string;
   mr_file_path: string | null;
+  sf_client_type?: string | null;
+  sf_title?: string | null;
+  st_client_type?: string | null;
+  st_title?: string | null;
 }
 
 const JOINED_SELECT = `
@@ -351,10 +359,16 @@ const JOINED_SELECT = `
     d.last_error AS d_last_error,
     d.created_at AS d_created_at,
     d.updated_at AS d_updated_at,
-    mr.file_path AS mr_file_path
+    mr.file_path AS mr_file_path,
+    sf.client_type AS sf_client_type,
+    sf.title AS sf_title,
+    st.client_type AS st_client_type,
+    st.title AS st_title
   FROM messages m
   JOIN deliveries d ON d.message_id = m.id
   LEFT JOIN mirror_records mr ON mr.message_id = m.id
+  LEFT JOIN sessions sf ON sf.conversation_id = m.from_conversation_id
+  LEFT JOIN sessions st ON st.conversation_id = COALESCE(d.acked_by_conversation_id, d.target_conversation_id, m.to_conversation_id)
 `;
 
 function mapSessionRow(row: SessionRow): SessionRecord {
@@ -425,7 +439,67 @@ function mapJoinedRow(row: JoinedMessageRow): MessageWithDelivery {
       updated_at: row.d_updated_at,
     },
     mirror_path: row.mr_file_path,
+    from_client_type: resolveClientTypeFromRow(
+      row.m_from_project,
+      row.m_from_conversation_id,
+      row.sf_client_type,
+    ),
+    from_session_title: resolveSessionTitleFromRow(
+      row.m_from_project,
+      row.m_from_conversation_id,
+      row.sf_title,
+    ),
+    to_client_type: resolveClientTypeFromRow(
+      row.m_to_project,
+      row.d_acked_by_conversation_id ??
+        row.d_target_conversation_id ??
+        row.m_to_conversation_id,
+      row.st_client_type,
+    ),
+    to_session_title: resolveSessionTitleFromRow(
+      row.m_to_project,
+      row.d_acked_by_conversation_id ??
+        row.d_target_conversation_id ??
+        row.m_to_conversation_id,
+      row.st_title,
+    ),
   };
+}
+
+function resolveClientTypeFromRow(
+  project: string,
+  conversationId: string | null | undefined,
+  joinedClientType: string | null | undefined,
+): string | null {
+  if (joinedClientType) return joinedClientType;
+  if (
+    project === "owner" ||
+    conversationId === "owner-ui" ||
+    conversationId === "owner-cli"
+  ) {
+    return "owner";
+  }
+  if (conversationId?.startsWith("claude-")) return "claude-code";
+  if (conversationId?.startsWith("codex-")) return "codex";
+  if (conversationId?.startsWith("ext-claude-desktop-")) return "claude-desktop";
+  if (conversationId?.startsWith("ext-cursor-")) return "cursor";
+  return null;
+}
+
+function resolveSessionTitleFromRow(
+  project: string,
+  conversationId: string | null | undefined,
+  joinedTitle: string | null | undefined,
+): string | null {
+  if (joinedTitle && joinedTitle.trim().length > 0) return joinedTitle.trim();
+  if (
+    project === "owner" ||
+    conversationId === "owner-ui" ||
+    conversationId === "owner-cli"
+  ) {
+    return "Owner";
+  }
+  return null;
 }
 
 export class MessageBus {
@@ -964,7 +1038,10 @@ export class MessageBus {
       .prepare(`${JOINED_SELECT} ${whereClause} ORDER BY m.seq DESC LIMIT ?`)
       .all(...params, limit) as unknown as JoinedMessageRow[];
 
-    const mapped = rows.map(mapJoinedRow);
+    const projectDefaults = this.buildProjectSessionDefaultsMap();
+    const mapped = rows.map((r) =>
+      this.enrichEndpointDefaults(mapJoinedRow(r), projectDefaults),
+    );
     const heldRows = mapped.filter((item) => item.delivery.state === "held_owner");
     const nonHeldRows = mapped.filter((item) => item.delivery.state !== "held_owner");
 
@@ -1013,8 +1090,10 @@ export class MessageBus {
       .prepare(`${JOINED_SELECT} WHERE m.thread_id = ? ORDER BY m.seq ASC`)
       .all(threadId) as unknown as JoinedMessageRow[];
 
+    const projectDefaults = this.buildProjectSessionDefaultsMap();
+
     const messages: Array<MessageWithDelivery & { redacted_held?: boolean }> = rows.map((r) => {
-      const item = mapJoinedRow(r);
+      const item = this.enrichEndpointDefaults(mapJoinedRow(r), projectDefaults);
       const isSender =
         options.caller_conversation_id !== undefined &&
         item.message.from_conversation_id === options.caller_conversation_id;
@@ -1148,7 +1227,15 @@ export class MessageBus {
       topic: string;
       body: string;
       from_project: string;
+      from_conversation_id: string;
       to_project: string;
+      to_conversation_id: string | null;
+      d_target_conversation_id: string | null;
+      d_acked_by_conversation_id: string | null;
+      sf_client_type: string | null;
+      sf_title: string | null;
+      st_client_type: string | null;
+      st_title: string | null;
       status: MessageStatus;
       d_state: DeliveryState;
       d_hold_reason: string | null;
@@ -1160,11 +1247,61 @@ export class MessageBus {
       rank: number | null;
     };
 
+    const projectDefaults = this.buildProjectSessionDefaultsMap();
+
+    const mapSearchRow = (r: SearchRow, snippet: string): SearchResultItem => {
+      const fromClient =
+        resolveClientTypeFromRow(r.from_project, r.from_conversation_id, r.sf_client_type) ??
+        projectDefaults.get(r.from_project)?.client_type ??
+        null;
+      const fromTitle =
+        resolveSessionTitleFromRow(r.from_project, r.from_conversation_id, r.sf_title) ??
+        projectDefaults.get(r.from_project)?.title ??
+        null;
+      const toConv =
+        r.d_acked_by_conversation_id ??
+        r.d_target_conversation_id ??
+        r.to_conversation_id;
+      const toClient =
+        resolveClientTypeFromRow(r.to_project, toConv, r.st_client_type) ??
+        projectDefaults.get(r.to_project)?.client_type ??
+        null;
+      const toTitle =
+        resolveSessionTitleFromRow(r.to_project, toConv, r.st_title) ??
+        projectDefaults.get(r.to_project)?.title ??
+        null;
+      return {
+        message_id: r.id,
+        thread_id: r.thread_id,
+        topic: r.topic,
+        from_project: r.from_project,
+        to_project: r.to_project,
+        from_client_type: fromClient,
+        from_session_title: fromTitle,
+        to_client_type: toClient,
+        to_session_title: toTitle,
+        status: r.status,
+        delivery_state: r.d_state,
+        hold_reason: r.d_hold_reason,
+        hop_count: r.hop_count,
+        created_at: r.created_at,
+        archived_at: r.archived_at,
+        snippet,
+        rank: typeof r.rank === "number" ? Number(r.rank.toFixed(4)) : null,
+      };
+    };
+
     const runFts = (ftsQuery: string): SearchRow[] => {
       const sql = `
         SELECT
           m.id, m.thread_id, m.topic, m.body,
-          m.from_project, m.to_project, m.status,
+          m.from_project, m.from_conversation_id,
+          m.to_project, m.to_conversation_id,
+          d.target_conversation_id AS d_target_conversation_id,
+          d.acked_by_conversation_id AS d_acked_by_conversation_id,
+          sf.client_type AS sf_client_type, sf.title AS sf_title,
+          st.client_type AS st_client_type, st.title AS st_title,
+          m.status,
           d.state AS d_state, d.hold_reason AS d_hold_reason,
           m.hop_count, m.created_at, t.archived_at,
           snippet(messages_fts, 1, '«', '»', '…', 20) AS snippet_body,
@@ -1174,6 +1311,8 @@ export class MessageBus {
         JOIN messages m ON m.seq = messages_fts.rowid
         JOIN deliveries d ON d.message_id = m.id
         JOIN threads t ON t.thread_id = m.thread_id
+        LEFT JOIN sessions sf ON sf.conversation_id = m.from_conversation_id
+        LEFT JOIN sessions st ON st.conversation_id = COALESCE(d.acked_by_conversation_id, d.target_conversation_id, m.to_conversation_id)
         WHERE messages_fts MATCH ?
         ${extraWhere}
         ORDER BY rank ASC, m.seq DESC
@@ -1208,21 +1347,7 @@ export class MessageBus {
               : r.snippet_topic && r.snippet_topic.includes("«")
                 ? r.snippet_topic
                 : r.snippet_body || buildCompactPreview(r.body, 180);
-          return {
-            message_id: r.id,
-            thread_id: r.thread_id,
-            topic: r.topic,
-            from_project: r.from_project,
-            to_project: r.to_project,
-            status: r.status,
-            delivery_state: r.d_state,
-            hold_reason: r.d_hold_reason,
-            hop_count: r.hop_count,
-            created_at: r.created_at,
-            archived_at: r.archived_at,
-            snippet: bestSnippet.replace(/\s+/g, " ").trim(),
-            rank: typeof r.rank === "number" ? Number(r.rank.toFixed(4)) : null,
-          };
+          return mapSearchRow(r, bestSnippet.replace(/\s+/g, " ").trim());
         });
         return {
           query: rawQuery,
@@ -1238,7 +1363,13 @@ export class MessageBus {
     const likeSql = `
       SELECT
         m.id, m.thread_id, m.topic, m.body,
-        m.from_project, m.to_project, m.status,
+        m.from_project, m.from_conversation_id,
+        m.to_project, m.to_conversation_id,
+        d.target_conversation_id AS d_target_conversation_id,
+        d.acked_by_conversation_id AS d_acked_by_conversation_id,
+        sf.client_type AS sf_client_type, sf.title AS sf_title,
+        st.client_type AS st_client_type, st.title AS st_title,
+        m.status,
         d.state AS d_state, d.hold_reason AS d_hold_reason,
         m.hop_count, m.created_at, t.archived_at,
         NULL AS snippet_body,
@@ -1247,6 +1378,8 @@ export class MessageBus {
       FROM messages m
       JOIN deliveries d ON d.message_id = m.id
       JOIN threads t ON t.thread_id = m.thread_id
+      LEFT JOIN sessions sf ON sf.conversation_id = m.from_conversation_id
+      LEFT JOIN sessions st ON st.conversation_id = COALESCE(d.acked_by_conversation_id, d.target_conversation_id, m.to_conversation_id)
       WHERE (
         m.topic LIKE ? ESCAPE '\\'
         OR m.body LIKE ? ESCAPE '\\'
@@ -1270,21 +1403,9 @@ export class MessageBus {
         limit,
       ) as unknown as SearchRow[];
 
-    const results: SearchResultItem[] = likeRows.map((r) => ({
-      message_id: r.id,
-      thread_id: r.thread_id,
-      topic: r.topic,
-      from_project: r.from_project,
-      to_project: r.to_project,
-      status: r.status,
-      delivery_state: r.d_state,
-      hold_reason: r.d_hold_reason,
-      hop_count: r.hop_count,
-      created_at: r.created_at,
-      archived_at: r.archived_at,
-      snippet: buildLikeExcerpt(r.body, rawQuery, 180),
-      rank: null,
-    }));
+    const results: SearchResultItem[] = likeRows.map((r) =>
+      mapSearchRow(r, buildLikeExcerpt(r.body, rawQuery, 180)),
+    );
 
     return {
       query: rawQuery,
@@ -1961,6 +2082,7 @@ export class MessageBus {
       .all(...params, safeLimit) as unknown as ThreadRecord[];
 
     const summaries: ThreadSummary[] = [];
+    const projectDefaults = this.buildProjectSessionDefaultsMap();
     for (const thread of threads) {
       const rows = this.db
         .prepare(`${JOINED_SELECT} WHERE m.thread_id = ? ORDER BY m.seq ASC`)
@@ -1968,6 +2090,10 @@ export class MessageBus {
       if (rows.length === 0) continue;
 
       const latest = rows[rows.length - 1]!;
+      const latestEnriched = this.enrichEndpointDefaults(
+        mapJoinedRow(latest),
+        projectDefaults,
+      );
       const participants = new Set<string>();
       let unreadCount = 0;
       let heldCount = 0;
@@ -1998,6 +2124,10 @@ export class MessageBus {
         latest_message_id: latest.m_id,
         latest_from: latest.m_from_project,
         latest_to: latest.m_to_project,
+        latest_from_client: latestEnriched.from_client_type ?? null,
+        latest_from_title: latestEnriched.from_session_title ?? null,
+        latest_to_client: latestEnriched.to_client_type ?? null,
+        latest_to_title: latestEnriched.to_session_title ?? null,
         latest_status: latest.m_status,
         latest_delivery_state: latest.d_state,
         latest_preview: preview + (latest.m_body.trim().length > 140 ? "..." : ""),
@@ -2006,6 +2136,53 @@ export class MessageBus {
     }
 
     return summaries;
+  }
+
+  private buildProjectSessionDefaultsMap(): Map<
+    string,
+    { client_type: string; title: string | null }
+  > {
+    const map = new Map<string, { client_type: string; title: string | null }>();
+    const sessions = this.listSessions(undefined, {
+      includeSubagents: false,
+      includeArchived: false,
+    });
+    const cfg = this.getConfig();
+    // Group active sessions by project_alias, preferring configured default_role then most recent
+    const byProject = new Map<string, SessionRecord[]>();
+    for (const s of sessions) {
+      const list = byProject.get(s.project_alias) ?? [];
+      list.push(s);
+      byProject.set(s.project_alias, list);
+    }
+    for (const [alias, list] of byProject) {
+      const defaultRole = cfg.projects[alias]?.default_role;
+      const preferred =
+        (defaultRole ? list.find((s) => s.role === defaultRole) : undefined) ??
+        list[0];
+      if (preferred) {
+        map.set(alias, {
+          client_type: preferred.client_type,
+          title: preferred.title,
+        });
+      }
+    }
+    return map;
+  }
+
+  private enrichEndpointDefaults(
+    item: MessageWithDelivery,
+    projectDefaults: Map<string, { client_type: string; title: string | null }>,
+  ): MessageWithDelivery {
+    const fromFallback = projectDefaults.get(item.message.from_project);
+    const toFallback = projectDefaults.get(item.message.to_project);
+    return {
+      ...item,
+      from_client_type: item.from_client_type ?? fromFallback?.client_type ?? null,
+      from_session_title: item.from_session_title ?? fromFallback?.title ?? null,
+      to_client_type: item.to_client_type ?? toFallback?.client_type ?? null,
+      to_session_title: item.to_session_title ?? toFallback?.title ?? null,
+    };
   }
 
   dismissHeldMessage(

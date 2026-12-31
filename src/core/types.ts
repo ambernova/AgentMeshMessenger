@@ -294,6 +294,10 @@ export interface MessageWithDelivery {
   message: MessageRecord;
   delivery: DeliveryRecord;
   mirror_path: string | null;
+  from_client_type?: string | null;
+  from_session_title?: string | null;
+  to_client_type?: string | null;
+  to_session_title?: string | null;
 }
 
 export interface AuditEvent {
@@ -456,6 +460,10 @@ export interface SearchResultItem {
   topic: string;
   from_project: string;
   to_project: string;
+  from_client_type?: string | null;
+  from_session_title?: string | null;
+  to_client_type?: string | null;
+  to_session_title?: string | null;
   status: MessageStatus;
   delivery_state: DeliveryState;
   hold_reason: string | null;
