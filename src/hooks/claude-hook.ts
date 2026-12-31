@@ -6,6 +6,11 @@ interface ClaudeHookStdinPayload {
   session_id?: string;
   cwd?: string;
   hook_event_name?: string;
+  agent_id?: string;
+  agent_type?: string;
+  parent_session_id?: string;
+  transcript_path?: string;
+  is_subagent?: boolean;
 }
 
 function parseCliArgs(argv: string[]): { dataDir?: string; eventOverride?: string } {
@@ -44,17 +49,43 @@ async function main(): Promise<void> {
       ? rawSessionId
       : `claude-${rawSessionId}`;
 
+    const isSubagent = Boolean(
+      payload.is_subagent ||
+        payload.agent_id?.trim() ||
+        payload.parent_session_id?.trim() ||
+        (payload.transcript_path && /[\\/]subagents[\\/]/i.test(payload.transcript_path)),
+    );
+
     const bus = new MessageBus(dataDir);
     const defaultTitle = cwd ? `Claude Code (${basename(cwd)})` : "Claude Code";
     try {
-      // Stop hook: mark Claude Code session IDLE so the Push Router can safely wake it
-      if (hookEventName === "Stop" || hookEventName === "SessionEnd") {
+      // SessionEnd: archive closed session so it leaves the active Sessions roster
+      if (hookEventName === "SessionEnd") {
         bus.registerOrTouchSession({
           conversation_id: conversationId,
           workspace_paths: cwd ? [cwd] : [],
           cwd,
           client_type: "claude-code",
           title: defaultTitle,
+          is_subagent: isSubagent,
+          parent_conversation_id: payload.parent_session_id?.trim() || null,
+          live_run_state: "NOT_FOUND",
+        });
+        bus.archiveSession(conversationId, true);
+        process.stdout.write("{}\n");
+        return;
+      }
+
+      // Stop hook: mark Claude Code session IDLE so the Push Router can safely wake it
+      if (hookEventName === "Stop") {
+        bus.registerOrTouchSession({
+          conversation_id: conversationId,
+          workspace_paths: cwd ? [cwd] : [],
+          cwd,
+          client_type: "claude-code",
+          title: defaultTitle,
+          is_subagent: isSubagent,
+          parent_conversation_id: payload.parent_session_id?.trim() || null,
           live_run_state: "RUN_STATE_IDLE",
         });
         process.stdout.write("{}\n");
@@ -71,6 +102,8 @@ async function main(): Promise<void> {
         cwd,
         client_type: "claude-code",
         title: defaultTitle,
+        is_subagent: isSubagent,
+        parent_conversation_id: payload.parent_session_id?.trim() || null,
         live_run_state: liveState,
       });
 

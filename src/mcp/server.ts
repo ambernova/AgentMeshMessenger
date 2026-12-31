@@ -139,8 +139,36 @@ async function main(): Promise<void> {
   });
   const transport = new StdioServerTransport();
 
-  process.on("SIGINT", () => process.exit(0));
-  process.on("SIGTERM", () => process.exit(0));
+  // Archive ephemeral synthetic external sessions cleanly when the MCP client closes stdio
+  const isSyntheticEphemeral = Boolean(boundConversationId && !args.sessionId?.trim());
+  let cleanedUp = false;
+  const archiveSyntheticOnExit = () => {
+    if (cleanedUp || !isSyntheticEphemeral || !boundConversationId) return;
+    cleanedUp = true;
+    try {
+      const cleanupBus = new MessageBus(args.dataDir, { skipMigrations: true });
+      try {
+        cleanupBus.archiveSession(boundConversationId, true);
+      } finally {
+        cleanupBus.close();
+      }
+    } catch {
+      // Best-effort cleanup on exit
+    }
+  };
+
+  transport.onclose = () => {
+    archiveSyntheticOnExit();
+  };
+  process.stdin.once("end", archiveSyntheticOnExit);
+  process.on("SIGINT", () => {
+    archiveSyntheticOnExit();
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    archiveSyntheticOnExit();
+    process.exit(0);
+  });
 
   await server.connect(transport);
 }

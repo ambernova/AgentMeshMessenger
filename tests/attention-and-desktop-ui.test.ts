@@ -271,4 +271,94 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it("hides Claude/Codex subagents, archives SessionEnd, deduplicates synthetic MCP rows, and cleans stale external zombies", () => {
+    const home = makeTempHome();
+    try {
+      const repoDir = join(home, "real-repo");
+      const bus = new MessageBus(home);
+
+      // 1. Synthetic MCP bridge row created for claude-code in repoDir
+      bus.registerOrTouchSession({
+        conversation_id: "claude-code-deadbeef",
+        workspace_paths: [repoDir],
+        cwd: repoDir,
+        client_type: "claude-code",
+      });
+      // 2. Real Claude UUID registers for same (client_type, cwd) -> synthetic row auto-archived
+      bus.registerOrTouchSession({
+        conversation_id: "claude-aaaaaaaa-1111-2222-3333-444444444444",
+        workspace_paths: [repoDir],
+        cwd: repoDir,
+        client_type: "claude-code",
+      });
+      assert.deepEqual(
+        bus.listSessions().map((s) => s.conversation_id),
+        ["claude-aaaaaaaa-1111-2222-3333-444444444444"],
+      );
+
+      // 3. Stale NOT_FOUND external row & stale synthetic row get cleaned by cleanupStaleExternalSessions
+      bus.registerOrTouchSession({
+        conversation_id: "codex-11223344",
+        workspace_paths: ["/tmp/other"],
+        cwd: "/tmp/other",
+        client_type: "codex",
+        live_run_state: "NOT_FOUND",
+      });
+      bus.registerOrTouchSession({
+        conversation_id: "agy-live-session",
+        workspace_paths: [repoDir],
+        cwd: repoDir,
+        client_type: "antigravity",
+      });
+      const cleaned = bus.cleanupStaleExternalSessions({ syntheticMaxAgeMinutes: 0 });
+      assert.equal(cleaned.archived_not_found, 1);
+      assert.equal(
+        bus.listSessions().some((s) => s.conversation_id === "codex-11223344"),
+        false,
+      );
+      assert.equal(
+        bus.listSessions().some((s) => s.conversation_id === "agy-live-session"),
+        true,
+      );
+      bus.close();
+
+      // 4. Claude hook with agent_id is hidden as a subagent; SessionEnd archives the main session
+      const subRes = spawnSync(
+        "node",
+        [resolve(process.cwd(), "dist/hook-claude.mjs"), "--data-dir", home],
+        {
+          input: JSON.stringify({
+            session_id: "cccccccc-1111-2222-3333-444444444444",
+            agent_id: "subagent-42",
+            cwd: repoDir,
+            hook_event_name: "SessionStart",
+          }),
+          encoding: "utf8",
+        },
+      );
+      assert.equal(subRes.status, 0);
+
+      const endRes = spawnSync(
+        "node",
+        [resolve(process.cwd(), "dist/hook-claude.mjs"), "--data-dir", home],
+        {
+          input: JSON.stringify({
+            session_id: "aaaaaaaa-1111-2222-3333-444444444444",
+            cwd: repoDir,
+            hook_event_name: "SessionEnd",
+          }),
+          encoding: "utf8",
+        },
+      );
+      assert.equal(endRes.status, 0);
+
+      const verifyBus = new MessageBus(home);
+      const visibleIds = verifyBus.listSessions().map((s) => s.conversation_id);
+      assert.deepEqual(visibleIds, ["agy-live-session"]);
+      verifyBus.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

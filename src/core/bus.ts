@@ -615,8 +615,133 @@ export class MessageBus {
       const row = this.db
         .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
         .get(input.conversation_id) as unknown as SessionRow;
+
+      // Deduplicate: when a native UUID external session registers via hook for a (client_type, cwd),
+      // archive any ephemeral synthetic MCP bridge row (<client>-<8hex>) for the same workspace.
+      const syntheticRe = /^(claude-code|codex|cursor|mcp)-[0-9a-f]{8}$/i;
+      if (
+        row.client_type &&
+        row.client_type !== "antigravity" &&
+        !syntheticRe.test(row.conversation_id) &&
+        cwd
+      ) {
+        const dupes = this.db
+          .prepare(
+            `SELECT conversation_id FROM sessions
+             WHERE is_archived = 0
+               AND client_type = ?
+               AND cwd = ?
+               AND conversation_id != ?`,
+          )
+          .all(row.client_type, cwd, row.conversation_id) as Array<{
+          conversation_id: string;
+        }>;
+        for (const d of dupes) {
+          if (syntheticRe.test(d.conversation_id)) {
+            this.db
+              .prepare(
+                "UPDATE sessions SET is_archived = 1, accept_incoming = 0 WHERE conversation_id = ?",
+              )
+              .run(d.conversation_id);
+          }
+        }
+      }
+
       return mapSessionRow(row);
     });
+  }
+
+  archiveSession(conversationId: string, archived = true): SessionRecord {
+    return withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(conversationId) as SessionRow | undefined;
+      if (!existing) {
+        throw new BusError("NOT_FOUND", `Session '${conversationId}' not found.`);
+      }
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET is_archived = ?,
+               accept_incoming = CASE WHEN ? = 1 THEN 0 ELSE accept_incoming END,
+               live_run_state = CASE WHEN ? = 1 THEN 'NOT_FOUND' ELSE live_run_state END
+           WHERE conversation_id = ?`,
+        )
+        .run(archived ? 1 : 0, archived ? 1 : 0, archived ? 1 : 0, conversationId);
+      const updated = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(conversationId) as unknown as SessionRow;
+      return mapSessionRow(updated);
+    });
+  }
+
+  /**
+   * Archives stale/dead external sessions so closed MCP bridges, deleted git worktrees,
+   * and historical NOT_FOUND external rows do not clutter the Sessions UI.
+   */
+  cleanupStaleExternalSessions(options?: {
+    syntheticMaxAgeMinutes?: number;
+    missingCwdMinAgeMinutes?: number;
+  }): {
+    archived_synthetic: number;
+    archived_not_found: number;
+    archived_missing_cwd: number;
+  } {
+    const synthMaxAgeMs = (options?.syntheticMaxAgeMinutes ?? 15) * 60_000;
+    const missingCwdMinAgeMs = (options?.missingCwdMinAgeMinutes ?? 5) * 60_000;
+    const nowMs = Date.now();
+    const syntheticRe = /^(claude-code|codex|cursor|mcp)-[0-9a-f]{8}$/i;
+
+    let archived_synthetic = 0;
+    let archived_not_found = 0;
+    let archived_missing_cwd = 0;
+
+    const rows = this.db
+      .prepare(
+        `SELECT conversation_id, client_type, cwd, live_run_state, last_seen_at
+         FROM sessions
+         WHERE is_archived = 0 AND is_subagent = 0 AND client_type != 'antigravity'`,
+      )
+      .all() as Array<{
+      conversation_id: string;
+      client_type: string;
+      cwd: string;
+      live_run_state: string | null;
+      last_seen_at: string;
+    }>;
+
+    const toArchive: string[] = [];
+    for (const r of rows) {
+      const ageMs = nowMs - (Date.parse(r.last_seen_at) || 0);
+      if (r.live_run_state === "NOT_FOUND") {
+        toArchive.push(r.conversation_id);
+        archived_not_found++;
+        continue;
+      }
+      if (syntheticRe.test(r.conversation_id) && ageMs >= synthMaxAgeMs) {
+        toArchive.push(r.conversation_id);
+        archived_synthetic++;
+        continue;
+      }
+      if (r.cwd && ageMs >= missingCwdMinAgeMs && !existsSync(r.cwd)) {
+        toArchive.push(r.conversation_id);
+        archived_missing_cwd++;
+        continue;
+      }
+    }
+
+    if (toArchive.length > 0) {
+      withImmediateTransaction(this.db, () => {
+        const stmt = this.db.prepare(
+          "UPDATE sessions SET is_archived = 1, accept_incoming = 0 WHERE conversation_id = ?",
+        );
+        for (const id of toArchive) {
+          stmt.run(id);
+        }
+      });
+    }
+
+    return { archived_synthetic, archived_not_found, archived_missing_cwd };
   }
 
   markIdentityInjected(conversationId: string): void {

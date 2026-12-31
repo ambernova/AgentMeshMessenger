@@ -878,16 +878,25 @@ export function createMessengerMcpServer(
     "app_toggle_session_incoming",
     {
       title: "Toggle Session Incoming Routing",
-      description: "App-only: Toggle accept_incoming for a registered session.",
+      description: "App-only: Toggle accept_incoming or archive/hide a registered session.",
       inputSchema: {
         conversation_id: z.string().min(1),
-        accept_incoming: z.boolean(),
+        accept_incoming: z.boolean().optional(),
+        archived: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const session = withBus((bus) => bus.updateSessionRegistration(args));
+        const session = withBus((bus) => {
+          if (args.archived !== undefined) {
+            return bus.archiveSession(args.conversation_id, args.archived);
+          }
+          return bus.updateSessionRegistration({
+            conversation_id: args.conversation_id,
+            accept_incoming: args.accept_incoming,
+          });
+        });
         return formatSuccess({ session });
       } catch (err) {
         return formatError(err);

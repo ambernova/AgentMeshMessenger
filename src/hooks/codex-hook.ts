@@ -8,6 +8,10 @@ interface CodexHookStdinPayload {
   conversation_id?: string;
   cwd?: string;
   hook_event_name?: string;
+  agent_id?: string;
+  parent_session_id?: string;
+  parent_thread_id?: string;
+  is_subagent?: boolean;
 }
 
 function parseCliArgs(argv: string[]): { dataDir?: string; eventOverride?: string } {
@@ -49,17 +53,42 @@ async function main(): Promise<void> {
       ? rawSessionId
       : `codex-${rawSessionId}`;
 
+    const parentId =
+      payload.parent_session_id?.trim() || payload.parent_thread_id?.trim() || null;
+    const isSubagent = Boolean(
+      payload.is_subagent || payload.agent_id?.trim() || parentId,
+    );
+
     const bus = new MessageBus(dataDir);
     const defaultTitle = cwd ? `Codex (${basename(cwd)})` : "Codex";
     try {
-      // Stop hook: mark Codex session IDLE so the Push Router can safely queue/resume it
-      if (hookEventName === "Stop" || hookEventName === "SessionEnd") {
+      // SessionEnd: archive closed session so it leaves the active Sessions roster
+      if (hookEventName === "SessionEnd") {
         bus.registerOrTouchSession({
           conversation_id: conversationId,
           workspace_paths: cwd ? [cwd] : [],
           cwd,
           client_type: "codex",
           title: defaultTitle,
+          is_subagent: isSubagent,
+          parent_conversation_id: parentId,
+          live_run_state: "NOT_FOUND",
+        });
+        bus.archiveSession(conversationId, true);
+        process.stdout.write("{}\n");
+        return;
+      }
+
+      // Stop hook: mark Codex session IDLE so the Push Router can safely queue/resume it
+      if (hookEventName === "Stop") {
+        bus.registerOrTouchSession({
+          conversation_id: conversationId,
+          workspace_paths: cwd ? [cwd] : [],
+          cwd,
+          client_type: "codex",
+          title: defaultTitle,
+          is_subagent: isSubagent,
+          parent_conversation_id: parentId,
           live_run_state: "RUN_STATE_IDLE",
         });
         process.stdout.write("{}\n");
@@ -76,6 +105,8 @@ async function main(): Promise<void> {
         cwd,
         client_type: "codex",
         title: defaultTitle,
+        is_subagent: isSubagent,
+        parent_conversation_id: parentId,
         live_run_state: liveState,
       });
 

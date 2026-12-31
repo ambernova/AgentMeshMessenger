@@ -155,13 +155,29 @@ export class PushRouterEngine {
    * from ConversationService into SQLite so the Inbox UI shows real states
    * and child subagents are filtered out automatically.
    */
-  async syncSessionMetadata(): Promise<{ checked: number; subagents_hidden: number; archived_hidden: number }> {
-    const result = { checked: 0, subagents_hidden: 0, archived_hidden: 0 };
-    if (!this.client.getConversationMetadata) {
-      return result;
-    }
+  async syncSessionMetadata(): Promise<{
+    checked: number;
+    subagents_hidden: number;
+    archived_hidden: number;
+    external_cleaned: number;
+  }> {
+    const result = {
+      checked: 0,
+      subagents_hidden: 0,
+      archived_hidden: 0,
+      external_cleaned: 0,
+    };
     const bus = new MessageBus(this.homeDir);
     try {
+      const extClean = bus.cleanupStaleExternalSessions();
+      result.external_cleaned =
+        extClean.archived_synthetic +
+        extClean.archived_not_found +
+        extClean.archived_missing_cwd;
+
+      if (!this.client.getConversationMetadata) {
+        return result;
+      }
       const sessions = bus.listSessions(undefined, {
         includeSubagents: false,
         includeArchived: false,

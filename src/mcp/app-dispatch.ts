@@ -61,7 +61,8 @@ const APP_TOOL_SCHEMAS = {
   }),
   app_toggle_session_incoming: z.object({
     conversation_id: z.string().min(1),
-    accept_incoming: z.boolean(),
+    accept_incoming: z.boolean().optional(),
+    archived: z.boolean().optional(),
   }),
   app_set_project_delivery_mode: z.object({
     project_alias: z.string().min(1),
@@ -308,7 +309,15 @@ export async function executeAppTool(
 
     case "app_toggle_session_incoming": {
       const args = APP_TOOL_SCHEMAS.app_toggle_session_incoming.parse(parsedObj);
-      const session = withBus((bus) => bus.updateSessionRegistration(args));
+      const session = withBus((bus) => {
+        if (args.archived !== undefined) {
+          return bus.archiveSession(args.conversation_id, args.archived);
+        }
+        return bus.updateSessionRegistration({
+          conversation_id: args.conversation_id,
+          accept_incoming: args.accept_incoming,
+        });
+      });
       return { session };
     }
 

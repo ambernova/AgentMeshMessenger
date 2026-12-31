@@ -259,6 +259,7 @@ const state = {
   lastAnalyticsExport: null as { file_path: string; filename: string; format: "csv" | "json" } | null,
   lastRetentionResult: null as RetentionResult | null,
   composeOpen: false,
+  showStaleSessions: false,
   busy: false,
   canUpdateContext: false,
   seenHeldIdsInitialized: false,
@@ -871,6 +872,27 @@ async function handleToggleIncoming(
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true);
   }
+}
+
+async function handleHideSession(conversationId: string): Promise<void> {
+  try {
+    await callAppTool("app_toggle_session_incoming", {
+      conversation_id: conversationId,
+      archived: true,
+    });
+    showToast(`Hidden session ${conversationId.slice(0, 8)}…`);
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+function isStaleSession(s: SessionWithState): boolean {
+  if (s.run_state === "NOT_FOUND") return true;
+  const isExternal = Boolean(s.client_type && s.client_type !== "antigravity");
+  if (!isExternal) return false;
+  const lastMs = Date.parse(s.last_seen_at);
+  return !Number.isNaN(lastMs) && Date.now() - lastMs > 24 * 3600 * 1000;
 }
 
 async function handleToggleProjectMode(
@@ -1702,7 +1724,11 @@ function renderApprovalsTab(): string {
 
 function renderSessionsTab(): string {
   const projects = state.snapshot?.projects ?? [];
-  const sessions = state.snapshot?.sessions ?? [];
+  const allSessions = state.snapshot?.sessions ?? [];
+  const staleCount = allSessions.filter(isStaleSession).length;
+  const sessions = state.showStaleSessions
+    ? allSessions
+    : allSessions.filter((s) => !isStaleSession(s));
   const routePolicies = state.snapshot?.route_policies ?? [];
   const projectOptions = getProjectOptions();
 
@@ -1855,9 +1881,12 @@ function renderSessionsTab(): string {
                 </td>
                 <td style="color:var(--fg-2)">${esc(relTime(s.last_seen_at))}</td>
                 <td>
-                  <button class="btn btn-sm" data-toggle-incoming="${esc(s.conversation_id)}" data-next-incoming="${s.accept_incoming ? "false" : "true"}">
-                    ${s.accept_incoming ? "Accepting" : "Muted"}
-                  </button>
+                  <div style="display:flex;gap:4px;align-items:center">
+                    <button class="btn btn-sm" data-toggle-incoming="${esc(s.conversation_id)}" data-next-incoming="${s.accept_incoming ? "false" : "true"}">
+                      ${s.accept_incoming ? "Accepting" : "Muted"}
+                    </button>
+                    <button class="btn btn-sm" data-hide-session="${esc(s.conversation_id)}" title="Hide / archive closed session">&times;</button>
+                  </div>
                 </td>
               </tr>
             `;
@@ -2057,7 +2086,14 @@ function renderSessionsTab(): string {
         </form>
       </div>
       <div>
-        <h3 class="section-title">Registered Agent Sessions (${sessions.length})</h3>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+          <h3 class="section-title" style="margin:0">Registered Agent Sessions (${sessions.length}${staleCount > 0 && !state.showStaleSessions ? ` active · ${staleCount} stale hidden` : ""})</h3>
+          ${
+            staleCount > 0
+              ? `<button class="btn btn-sm" id="btn-toggle-stale-sessions">${state.showStaleSessions ? "Hide stale (&gt;24h)" : `Show stale (${staleCount})`}</button>`
+              : ""
+          }
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -2288,7 +2324,9 @@ function render(): void {
   const unreadCount = (state.snapshot?.threads ?? [])
     .filter((t) => !t.archived_at)
     .reduce((sum, t) => sum + t.unread_count, 0);
-  const sessionCount = state.snapshot?.sessions.length ?? 0;
+  const sessionCount = (state.snapshot?.sessions ?? []).filter(
+    (s) => !isStaleSession(s),
+  ).length;
 
   updateDocumentAttentionBadge(heldCount, unreadCount);
 
@@ -2835,6 +2873,18 @@ function bindEvents(): void {
       const next = el.dataset.nextIncoming === "true";
       if (id) void handleToggleIncoming(id, next);
     });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-hide-session]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.hideSession;
+      if (id) void handleHideSession(id);
+    });
+  });
+
+  document.getElementById("btn-toggle-stale-sessions")?.addEventListener("click", () => {
+    state.showStaleSessions = !state.showStaleSessions;
+    render();
   });
 
   document.querySelectorAll<HTMLElement>("[data-toggle-proj-mode]").forEach((el) => {
