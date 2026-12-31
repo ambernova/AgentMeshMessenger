@@ -170,6 +170,15 @@ export function installMacosTray(options: {
   );
   chmodSync(paths.binaryPath, 0o755);
 
+  // Ad-hoc sign the .app bundle so macOS UNUserNotificationCenter accepts clickable notifications
+  try {
+    execFileSync("codesign", ["--force", "--deep", "--sign", "-", paths.appBundleDir], {
+      stdio: "pipe",
+    });
+  } catch {
+    // Non-fatal if codesign is unavailable
+  }
+
   let launchAgentPath: string | null = null;
   if (options.enableLaunchAgent !== false) {
     mkdirSync(dirname(paths.launchAgentPath), { recursive: true });

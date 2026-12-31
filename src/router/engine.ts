@@ -129,7 +129,7 @@ export class PushRouterEngine {
     this.homeDir = options.homeDir;
     this.client = options.client;
     this.externalDispatcher =
-      options.externalDispatcher ?? new LiveExternalDispatcher();
+      options.externalDispatcher ?? new LiveExternalDispatcher(options.homeDir);
     this.uiBaseUrl = options.uiBaseUrl;
     this.onLog = options.onLog;
   }
@@ -664,6 +664,8 @@ export class PushRouterEngine {
             sound: config.router.notify_sound,
             openUrl: this.buildUiUrl({ tab: "approvals", msg: hm.id }),
             group: `agentmesh-held-${hm.id}`,
+            msgId: hm.id,
+            category: "OWNER_APPROVAL",
           });
           bus.recordNotificationReceipt(hm.id, "held_owner");
           bus.audit.log("owner_gate_notified", {
@@ -691,6 +693,8 @@ export class PushRouterEngine {
               sound: config.router.notify_sound,
               openUrl: this.buildUiUrl({ tab: "approvals", msg: hm.id }),
               group: `agentmesh-held-${hm.id}`,
+              msgId: hm.id,
+              category: "OWNER_APPROVAL",
             });
             bus.recordNotificationReceipt(hm.id, "held_owner_renudge");
             bus.audit.log("owner_gate_renudged", {

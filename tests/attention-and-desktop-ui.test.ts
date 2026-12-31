@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -10,10 +10,11 @@ import { createStandaloneUiHandler } from "../src/cli/ui-server.js";
 import { MessageBus } from "../src/core/bus.js";
 import type { AntigravityRuntimeClient } from "../src/router/client.js";
 import { PushRouterEngine } from "../src/router/engine.js";
-import type {
-  ExternalDispatcher,
-  ExternalWakeRequest,
-  OsNotificationRequest,
+import {
+  LiveExternalDispatcher,
+  type ExternalDispatcher,
+  type ExternalWakeRequest,
+  type OsNotificationRequest,
 } from "../src/router/external.js";
 
 function makeTempHome(): string {
@@ -357,6 +358,43 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       const visibleIds = verifyBus.listSessions().map((s) => s.conversation_id);
       assert.deepEqual(visibleIds, ["agy-live-session"]);
       verifyBus.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("routes macOS notifications into AgentMeshTray queue instead of osascript when tray heartbeat is fresh", async () => {
+    if (process.platform !== "darwin") return;
+    const home = makeTempHome();
+    try {
+      writeFileSync(
+        join(home, "tray-heartbeat.json"),
+        JSON.stringify({ pid: process.pid, updated_at_ms: Date.now() }),
+      );
+      const dispatcher = new LiveExternalDispatcher(home);
+      const ok = await dispatcher.sendOsNotification({
+        title: "AgentMesh — Approval Needed",
+        subtitle: "alpha → beta (MAX_HOPS_EXCEEDED)",
+        body: "MSG-0099: test",
+        urgency: "critical",
+        sound: true,
+        openUrl: "http://127.0.0.1:4789/?tab=approvals&msg=MSG-0099",
+        group: "agentmesh-held-MSG-0099",
+        msgId: "MSG-0099",
+        category: "OWNER_APPROVAL",
+      });
+      assert.equal(ok, true);
+      const files = readdirSync(join(home, "tray-notifications")).filter((f) =>
+        f.endsWith(".json"),
+      );
+      assert.equal(files.length, 1);
+      const queued = JSON.parse(
+        readFileSync(join(home, "tray-notifications", files[0]!), "utf8"),
+      ) as { open_url: string; msg_id: string; category: string; sound: boolean };
+      assert.equal(queued.open_url, "http://127.0.0.1:4789/?tab=approvals&msg=MSG-0099");
+      assert.equal(queued.msg_id, "MSG-0099");
+      assert.equal(queued.category, "OWNER_APPROVAL");
+      assert.equal(queued.sound, true);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

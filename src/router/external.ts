@@ -1,5 +1,8 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { getMessengerPaths } from "../core/paths.js";
 import type {
   ClaudePermissionMode,
   ClaudeWakeMode,
@@ -32,10 +35,14 @@ export interface OsNotificationRequest {
   urgency?: "critical" | "normal";
   /** Play notification sound when urgency === 'critical' (default true). */
   sound?: boolean;
-  /** Optional deep-link URL opened when clicking the notification (supported by terminal-notifier). */
+  /** Optional deep-link URL opened when clicking the notification (supported by AgentMeshTray & terminal-notifier). */
   openUrl?: string;
   /** Optional deduplication group ID for notification banners. */
   group?: string;
+  /** Optional message ID for native inline Approve/Review actions in AgentMeshTray. */
+  msgId?: string;
+  /** Optional notification category ('OWNER_APPROVAL' enables inline Approve button on macOS). */
+  category?: "OWNER_APPROVAL" | "INFO";
 }
 
 export interface ExternalDispatcher {
@@ -143,6 +150,53 @@ function spawnDetached(
 }
 
 export class LiveExternalDispatcher implements ExternalDispatcher {
+  private readonly homeDir?: string;
+
+  constructor(homeDir?: string) {
+    this.homeDir = homeDir;
+  }
+
+  private tryEnqueueMacosTrayNotification(payload: {
+    id: string;
+    title: string;
+    subtitle: string;
+    body: string;
+    urgency: "critical" | "normal";
+    sound: boolean;
+    open_url?: string;
+    msg_id?: string;
+    category?: string;
+  }): boolean {
+    try {
+      const { homeDir } = getMessengerPaths(this.homeDir);
+      const hbPath = join(homeDir, "tray-heartbeat.json");
+      if (!existsSync(hbPath)) return false;
+      const hb = JSON.parse(readFileSync(hbPath, "utf8")) as {
+        updated_at_ms?: number;
+      };
+      if (
+        typeof hb.updated_at_ms !== "number" ||
+        Date.now() - hb.updated_at_ms > 20_000
+      ) {
+        return false;
+      }
+
+      const queueDir = join(homeDir, "tray-notifications");
+      mkdirSync(queueDir, { recursive: true });
+      const baseName = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+      const tmpPath = join(queueDir, `.${baseName}.tmp`);
+      const finalPath = join(queueDir, `${baseName}.json`);
+      writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      renameSync(tmpPath, finalPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async wakeSession(req: ExternalWakeRequest): Promise<ExternalWakeResult> {
     if (req.clientType === "codex") {
       // Primary: native `codex queue --thread <uuid> --message <prompt> --resume`
@@ -243,10 +297,7 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
   }
 
   async sendOsNotification(req: OsNotificationRequest): Promise<boolean> {
-    if (
-      process.env.AGY_DISABLE_OS_NOTIFY === "1" ||
-      process.execArgv.includes("--test")
-    ) {
+    if (process.env.AGY_DISABLE_OS_NOTIFY === "1") {
       return false;
     }
     const clean = (s: string, max: number) =>
@@ -263,7 +314,26 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
 
     try {
       if (process.platform === "darwin") {
-        // Prefer terminal-notifier when available (supports clickable -open deep-links)
+        // 1. Best path: route through native AgentMeshTray.app (clickable UNUserNotificationCenter,
+        //    never opens Script Editor, supports inline Review / Approve buttons)
+        const queued = this.tryEnqueueMacosTrayNotification({
+          id: clean(req.group || `agentmesh-${Date.now()}-${randomBytes(3).toString("hex")}`, 80),
+          title,
+          subtitle,
+          body,
+          urgency: isCritical ? "critical" : "normal",
+          sound: playSound,
+          open_url: openUrl,
+          msg_id: req.msgId,
+          category: req.category,
+        });
+        if (queued) {
+          return true;
+        }
+        if (process.execArgv.includes("--test")) {
+          return false;
+        }
+        // 2. Fallback: terminal-notifier when installed (also clickable, never opens Script Editor)
         if (openUrl) {
           try {
             const tnArgs = [
@@ -288,7 +358,7 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
             // Fall through to built-in osascript when terminal-notifier is not installed
           }
         }
-        // Pass text strictly via argv — zero AppleScript quoting/injection risk
+        // 3. Last resort when neither AgentMeshTray nor terminal-notifier is running
         const script = playSound
           ? 'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name "Glass"\nend run'
           : "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\nend run";
@@ -298,6 +368,9 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
           { timeoutMs: 5_000 },
         );
         return true;
+      }
+      if (process.execArgv.includes("--test")) {
+        return false;
       }
       if (process.platform === "linux") {
         const nsArgs = [

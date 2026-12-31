@@ -33,9 +33,22 @@ struct TrayStatusResponse: Decodable {
     let held_items: [HeldItem]
 }
 
+struct QueuedNotification: Decodable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let body: String
+    let urgency: String?
+    let sound: Bool?
+    let open_url: String?
+    let msg_id: String?
+    let category: String?
+}
+
 final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem!
     private var pollTimer: Timer?
+    private var notifyQueueTimer: Timer?
     private var currentMeta: RouterUiMeta?
     private var currentStatus: TrayStatusResponse?
     private var seenHeldIds = Set<String>()
@@ -62,10 +75,90 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         updateStatusBarTitle(connected: false, heldCount: 0, unreadCount: 0)
         rebuildMenu()
         setupNotifications()
+        writeHeartbeat()
 
         pollOnce()
+        drainNotificationQueue()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.writeHeartbeat()
             self?.pollOnce()
+        }
+        notifyQueueTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.drainNotificationQueue()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let hbPath = (homeDir as NSString).appendingPathComponent("tray-heartbeat.json")
+        try? FileManager.default.removeItem(atPath: hbPath)
+    }
+
+    private func writeHeartbeat() {
+        let hbPath = (homeDir as NSString).appendingPathComponent("tray-heartbeat.json")
+        let payload: [String: Any] = [
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "updated_at_ms": Int64(Date().timeIntervalSince1970 * 1000)
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
+            try? data.write(to: URL(fileURLWithPath: hbPath), options: .atomic)
+        }
+    }
+
+    private func drainNotificationQueue() {
+        let queueDir = (homeDir as NSString).appendingPathComponent("tray-notifications")
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: queueDir) else {
+            return
+        }
+        let jsonFiles = files.filter { $0.hasSuffix(".json") }.sorted()
+        guard !jsonFiles.isEmpty else { return }
+
+        let center = UNUserNotificationCenter.current()
+        for file in jsonFiles {
+            let fullPath = (queueDir as NSString).appendingPathComponent(file)
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)) else {
+                try? FileManager.default.removeItem(atPath: fullPath)
+                continue
+            }
+            try? FileManager.default.removeItem(atPath: fullPath)
+
+            guard let item = try? JSONDecoder().decode(QueuedNotification.self, from: data) else {
+                continue
+            }
+
+            if let msgId = item.msg_id, !msgId.isEmpty {
+                seenHeldIds.insert(msgId)
+            }
+
+            let content = UNMutableNotificationContent()
+            content.title = item.title
+            if let sub = item.subtitle, !sub.isEmpty {
+                content.subtitle = sub
+            }
+            content.body = item.body
+            if item.sound == true {
+                content.sound = .default
+            }
+            if item.category == "OWNER_APPROVAL" {
+                content.categoryIdentifier = "OWNER_APPROVAL"
+            }
+
+            var userInfo: [AnyHashable: Any] = [:]
+            if let msgId = item.msg_id, !msgId.isEmpty {
+                userInfo["msg_id"] = msgId
+            }
+            if let openUrl = item.open_url, !openUrl.isEmpty {
+                userInfo["open_url"] = openUrl
+            } else if let base = currentMeta?.url {
+                userInfo["open_url"] = "\(base)/?tab=approvals"
+            }
+            content.userInfo = userInfo
+
+            let req = UNNotificationRequest(
+                identifier: item.id,
+                content: content,
+                trigger: nil
+            )
+            center.add(req, withCompletionHandler: nil)
         }
     }
 
