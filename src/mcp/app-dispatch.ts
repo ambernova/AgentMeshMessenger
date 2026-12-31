@@ -128,6 +128,31 @@ const APP_TOOL_SCHEMAS = {
     claude_wake_mode: z.enum(CLAUDE_WAKE_MODES).optional(),
     claude_permission_mode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
   }),
+  app_update_bus_config: z.object({
+    default_delivery_mode: z.enum(["passive", "push"]).optional(),
+    max_hops: z.number().int().min(1).max(100).optional(),
+    apply_max_hops_to_active_threads: z.boolean().optional(),
+    inline_body_limit_bytes: z.number().int().min(256).max(1_048_576).optional(),
+    inline_batch_limit_bytes: z.number().int().min(512).max(2_097_152).optional(),
+    poll_interval_ms: z.number().int().min(200).max(60_000).optional(),
+    max_attempts: z.number().int().min(1).max(200).optional(),
+    backoff_seconds: z.array(z.number().int().min(1).max(3600)).min(1).optional(),
+    as_user: z.boolean().optional(),
+    spawn_model: z.string().min(1).max(120).optional(),
+    external_busy_stale_seconds: z.number().int().min(30).max(86_400).optional(),
+    ui_port: z.number().int().min(0).max(65535).optional(),
+    external_push_mode: z.enum(EXTERNAL_PUSH_MODES).optional(),
+    notify_on_held: z.boolean().optional(),
+    notify_on_external_wake: z.boolean().optional(),
+    notify_sound: z.boolean().optional(),
+    notify_renudge_minutes: z.number().int().min(0).max(1440).optional(),
+    claude_wake_mode: z.enum(CLAUDE_WAKE_MODES).optional(),
+    claude_permission_mode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
+    mirror_enabled: z.boolean().optional(),
+    mirror_root_dir: z.string().max(500).optional(),
+    mirror_default_channel: z.string().max(120).optional(),
+    mirror_filename_template: z.string().max(200).optional(),
+  }),
 } as const;
 
 export type AppToolName = keyof typeof APP_TOOL_SCHEMAS;
@@ -194,6 +219,13 @@ export async function executeAppTool(
         return {
           home_dir: bus.paths.homeDir,
           mirror_enabled: cfg.mirror.enabled,
+          bus_config: {
+            default_delivery_mode: cfg.default_delivery_mode,
+            max_hops: cfg.max_hops,
+            inline_body_limit_bytes: cfg.inline_body_limit_bytes,
+            inline_batch_limit_bytes: cfg.inline_batch_limit_bytes,
+          },
+          mirror: cfg.mirror,
           router: cfg.router,
           retention: cfg.retention,
           storage_stats: storageStats,
@@ -368,6 +400,24 @@ export async function executeAppTool(
           });
         }
         return { router: cfg.router, projects: cfg.projects };
+      });
+    }
+
+    case "app_update_bus_config": {
+      const args = APP_TOOL_SCHEMAS.app_update_bus_config.parse(parsedObj);
+      return withBus((bus) => {
+        const res = bus.updateBusConfig(args);
+        return {
+          bus_config: {
+            default_delivery_mode: res.config.default_delivery_mode,
+            max_hops: res.config.max_hops,
+            inline_body_limit_bytes: res.config.inline_body_limit_bytes,
+            inline_batch_limit_bytes: res.config.inline_batch_limit_bytes,
+          },
+          mirror: res.config.mirror,
+          router: res.config.router,
+          updated_active_threads: res.updated_active_threads,
+        };
       });
     }
   }

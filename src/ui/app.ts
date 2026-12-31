@@ -98,7 +98,27 @@ interface ProjectSummary {
   allow_spawn_conversation: boolean;
 }
 
+interface BusCoreConfig {
+  default_delivery_mode: "passive" | "push";
+  max_hops: number;
+  inline_body_limit_bytes: number;
+  inline_batch_limit_bytes: number;
+}
+
+interface MirrorSettings {
+  enabled: boolean;
+  root_dir?: string;
+  default_channel: string;
+  filename_template: string;
+}
+
 interface RouterExternalConfig {
+  poll_interval_ms?: number;
+  backoff_seconds?: number[];
+  max_attempts?: number;
+  as_user?: boolean;
+  spawn_model?: string;
+  external_busy_stale_seconds?: number;
   external_push_mode: "passive" | "notify" | "wake";
   notify_on_held: boolean;
   notify_on_external_wake: boolean;
@@ -154,6 +174,8 @@ interface RetentionResult {
 interface SnapshotPayload {
   home_dir: string;
   mirror_enabled: boolean;
+  bus_config?: BusCoreConfig;
+  mirror?: MirrorSettings;
   router?: RouterExternalConfig;
   retention: RetentionConfig;
   storage_stats: StorageStats;
@@ -1685,11 +1707,32 @@ function renderSessionsTab(): string {
   const projectOptions = getProjectOptions();
 
   const routerCfg: RouterExternalConfig = state.snapshot?.router ?? {
+    poll_interval_ms: 2000,
+    backoff_seconds: [5, 15, 30],
+    max_attempts: 20,
+    as_user: false,
+    spawn_model: "flash",
+    external_busy_stale_seconds: 600,
     external_push_mode: "passive",
     notify_on_held: true,
     notify_on_external_wake: true,
+    notify_sound: true,
+    notify_renudge_minutes: 15,
+    ui_port: 4789,
     claude_wake_mode: "bg",
     claude_permission_mode: "acceptEdits",
+  };
+  const busCfg: BusCoreConfig = state.snapshot?.bus_config ?? {
+    default_delivery_mode: "passive",
+    max_hops: 4,
+    inline_body_limit_bytes: 2048,
+    inline_batch_limit_bytes: 6144,
+  };
+  const mirrorCfg: MirrorSettings = state.snapshot?.mirror ?? {
+    enabled: Boolean(state.snapshot?.mirror_enabled),
+    root_dir: "",
+    default_channel: "general",
+    filename_template: "YYYY-MM-DD-<NN>-<from>-to-<to>-<slug>.md",
   };
 
   const projCards = projects
@@ -1873,8 +1916,106 @@ function renderSessionsTab(): string {
                 <option value="print" ${routerCfg.claude_wake_mode === "print" ? "selected" : ""}>Headless (-p --resume)</option>
               </select>
             </label>
+            <label style="display:inline-flex;align-items:center;gap:6px">
+              <span>Claude Permission:</span>
+              <select id="sel-claude-perm-mode" style="font-size:11.5px;padding:2px 6px">
+                ${(["acceptEdits", "auto", "plan", "manual", "dontAsk"] as const)
+                  .map(
+                    (pm) =>
+                      `<option value="${pm}" ${routerCfg.claude_permission_mode === pm ? "selected" : ""}>${pm}</option>`,
+                  )
+                  .join("")}
+              </select>
+            </label>
           </div>
         </div>
+      </div>
+      <div>
+        <h3 class="section-title">Global Bus, Router &amp; Mirror Settings (config.json)</h3>
+        <form id="bus-config-form" class="retention-box" style="margin-top:0">
+          <div class="config-group-label">Messaging &amp; Loop Guardrails</div>
+          <div class="retention-grid">
+            <div class="field">
+              <label>Max Hops (per thread, 1–100)</label>
+              <input type="number" name="max_hops" min="1" max="100" value="${busCfg.max_hops}" required />
+            </div>
+            <div class="field">
+              <label>Default Delivery Mode</label>
+              <select name="default_delivery_mode">
+                <option value="passive" ${busCfg.default_delivery_mode === "passive" ? "selected" : ""}>passive</option>
+                <option value="push" ${busCfg.default_delivery_mode === "push" ? "selected" : ""}>push</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Inline Body Limit (bytes)</label>
+              <input type="number" name="inline_body_limit_bytes" min="256" max="1048576" value="${busCfg.inline_body_limit_bytes}" required />
+            </div>
+            <div class="field">
+              <label>Inline Batch Limit (bytes)</label>
+              <input type="number" name="inline_batch_limit_bytes" min="512" max="2097152" value="${busCfg.inline_batch_limit_bytes}" required />
+            </div>
+          </div>
+          <div class="config-group-label">Push Router Engine</div>
+          <div class="retention-grid">
+            <div class="field">
+              <label>Poll Interval (ms, min 200)</label>
+              <input type="number" name="poll_interval_ms" min="200" max="60000" value="${routerCfg.poll_interval_ms ?? 2000}" required />
+            </div>
+            <div class="field">
+              <label>Max Delivery Attempts</label>
+              <input type="number" name="max_attempts" min="1" max="200" value="${routerCfg.max_attempts ?? 20}" required />
+            </div>
+            <div class="field">
+              <label>Backoff Schedule (sec, CSV)</label>
+              <input type="text" name="backoff_seconds" value="${esc((routerCfg.backoff_seconds ?? [5, 15, 30]).join(", "))}" required />
+            </div>
+            <div class="field">
+              <label>External Busy Stale (sec)</label>
+              <input type="number" name="external_busy_stale_seconds" min="30" max="86400" value="${routerCfg.external_busy_stale_seconds ?? 600}" required />
+            </div>
+            <div class="field">
+              <label>Embedded UI / Tray Port (0=off)</label>
+              <input type="number" name="ui_port" min="0" max="65535" value="${routerCfg.ui_port ?? 4789}" required />
+            </div>
+            <div class="field">
+              <label>Spawn Model</label>
+              <input type="text" name="spawn_model" value="${esc(routerCfg.spawn_model ?? "flash")}" required />
+            </div>
+          </div>
+          <div class="config-group-label">Markdown Mirror (Append-Only)</div>
+          <div class="retention-grid">
+            <div class="field">
+              <label>Mirror Root Directory</label>
+              <input type="text" name="mirror_root_dir" value="${esc(mirrorCfg.root_dir ?? "")}" placeholder="~/.config/agy-messenger/exports" />
+            </div>
+            <div class="field">
+              <label>Default Channel</label>
+              <input type="text" name="mirror_default_channel" value="${esc(mirrorCfg.default_channel)}" />
+            </div>
+            <div class="field">
+              <label>Filename Template</label>
+              <input type="text" name="mirror_filename_template" value="${esc(mirrorCfg.filename_template)}" />
+            </div>
+          </div>
+          <div class="retention-actions">
+            <label class="check-label">
+              <input type="checkbox" name="apply_max_hops_to_active_threads" checked />
+              Apply <code>max_hops</code> to existing active threads
+            </label>
+            <label class="check-label">
+              <input type="checkbox" name="mirror_enabled" ${mirrorCfg.enabled ? "checked" : ""} />
+              Enable Markdown mirror
+            </label>
+            <label class="check-label">
+              <input type="checkbox" name="as_user" ${routerCfg.as_user ? "checked" : ""} />
+              Deliver <code>as_user</code>
+            </label>
+            <button type="submit" class="btn btn-sm btn-primary" style="margin-left:auto">Save Configuration</button>
+          </div>
+          <div style="font-size:11px;color:var(--fg-2)">
+            Persists immediately to <code>config.json</code>. Restart <b>AgentMesh Push Router</b> if changing poll interval or UI port.
+          </div>
+        </form>
       </div>
       <div>
         <h3 class="section-title">Route Governance Policies (allow / ask / deny)</h3>
@@ -2806,6 +2947,77 @@ function bindEvents(): void {
       try {
         await callAppTool("app_set_external_push_config", { claude_wake_mode: mode });
         showToast(`Claude wake strategy set to ${mode}.`);
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+
+  document.getElementById("sel-claude-perm-mode")?.addEventListener("change", (ev) => {
+    const mode = (ev.target as HTMLSelectElement).value;
+    void (async () => {
+      try {
+        await callAppTool("app_set_external_push_config", { claude_permission_mode: mode });
+        showToast(`Claude permission mode set to ${mode}.`);
+        await refreshAll(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    })();
+  });
+
+  document.getElementById("bus-config-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const form = ev.target as HTMLFormElement;
+    const fd = new FormData(form);
+    const backoffRaw = String(fd.get("backoff_seconds") ?? "5,15,30");
+    const backoffNums = backoffRaw
+      .split(/[,\s]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (backoffNums.length === 0) {
+      showToast("Backoff schedule must contain positive integers (e.g. 5, 15, 30).", true);
+      return;
+    }
+
+    const applyActive =
+      form.querySelector<HTMLInputElement>('input[name="apply_max_hops_to_active_threads"]')
+        ?.checked ?? false;
+    const mirrorEnabled =
+      form.querySelector<HTMLInputElement>('input[name="mirror_enabled"]')?.checked ?? false;
+    const asUser =
+      form.querySelector<HTMLInputElement>('input[name="as_user"]')?.checked ?? false;
+
+    void (async () => {
+      try {
+        const res = await callAppTool<{ updated_active_threads?: number }>(
+          "app_update_bus_config",
+          {
+            max_hops: Number(fd.get("max_hops") ?? 4),
+            apply_max_hops_to_active_threads: applyActive,
+            default_delivery_mode: String(fd.get("default_delivery_mode") ?? "passive"),
+            inline_body_limit_bytes: Number(fd.get("inline_body_limit_bytes") ?? 2048),
+            inline_batch_limit_bytes: Number(fd.get("inline_batch_limit_bytes") ?? 6144),
+            poll_interval_ms: Number(fd.get("poll_interval_ms") ?? 2000),
+            max_attempts: Number(fd.get("max_attempts") ?? 20),
+            backoff_seconds: backoffNums,
+            external_busy_stale_seconds: Number(fd.get("external_busy_stale_seconds") ?? 600),
+            ui_port: Number(fd.get("ui_port") ?? 4789),
+            spawn_model: String(fd.get("spawn_model") ?? "flash").trim() || "flash",
+            as_user: asUser,
+            mirror_enabled: mirrorEnabled,
+            mirror_root_dir: String(fd.get("mirror_root_dir") ?? "").trim(),
+            mirror_default_channel: String(fd.get("mirror_default_channel") ?? "general").trim(),
+            mirror_filename_template: String(fd.get("mirror_filename_template") ?? "").trim(),
+          },
+        );
+        const bumped = res.updated_active_threads ?? 0;
+        showToast(
+          bumped > 0
+            ? `Configuration saved (updated max_hops on ${bumped} active thread${bumped === 1 ? "" : "s"}).`
+            : "Configuration saved to config.json.",
+        );
         await refreshAll(true);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);

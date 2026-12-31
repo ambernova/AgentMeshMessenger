@@ -90,9 +90,10 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
 
       // Verify all app_* tools strictly have visibility: ["app"]
       const appTools = tools.filter((t) => t.name.startsWith("app_"));
-      assert.equal(appTools.length, 17);
+      assert.equal(appTools.length, 18);
       assert.ok(appTools.some((t) => t.name === "app_search_messages"));
       assert.ok(appTools.some((t) => t.name === "app_set_external_push_config"));
+      assert.ok(appTools.some((t) => t.name === "app_update_bus_config"));
       for (const t of appTools) {
         assert.deepEqual(
           (t._meta?.ui as { visibility?: string[] })?.visibility,
@@ -114,10 +115,35 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
       const snap = JSON.parse(
         (snapRes.content as Array<{ text: string }>)[0]!.text,
       ) as {
+        bus_config?: { max_hops: number; default_delivery_mode: string };
         held_messages: Array<{ message: { id: string; body: string } }>;
         projects: Array<{ alias: string; delivery_mode: string }>;
       };
       assert.equal(snap.held_messages.length, 2);
+      assert.equal(snap.bus_config?.max_hops, 4);
+
+      // Update global config via app_update_bus_config (including bumping active threads)
+      const cfgUpdateRes = await client.callTool({
+        name: "app_update_bus_config",
+        arguments: {
+          max_hops: 8,
+          apply_max_hops_to_active_threads: true,
+          poll_interval_ms: 1500,
+          backoff_seconds: [5, 10, 20],
+        },
+      });
+      assert.equal(cfgUpdateRes.isError, undefined);
+      const cfgUpdated = JSON.parse(
+        (cfgUpdateRes.content as Array<{ text: string }>)[0]!.text,
+      ) as {
+        bus_config: { max_hops: number };
+        router: { poll_interval_ms: number; backoff_seconds: number[] };
+        updated_active_threads: number;
+      };
+      assert.equal(cfgUpdated.bus_config.max_hops, 8);
+      assert.equal(cfgUpdated.router.poll_interval_ms, 1500);
+      assert.deepEqual(cfgUpdated.router.backoff_seconds, [5, 10, 20]);
+      assert.equal(cfgUpdated.updated_active_threads, 2);
       assert.ok(snap.held_messages.some((m) => m.message.body === "HELD_BODY_APPROVE_SECRET"));
 
       // 4. Approve held1 via app_approve_owner_gate -> transitions to pending & resets hop_count

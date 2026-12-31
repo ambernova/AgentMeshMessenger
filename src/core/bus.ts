@@ -6,6 +6,7 @@ import { computeAnalyticsReport, formatAnalyticsCsv } from "./analytics.js";
 import { AuditLogger } from "./audit.js";
 import {
   loadConfig,
+  normalizePath,
   resolveEffectiveDeliveryMode,
   resolveExternalPushMode,
   resolveProjectAlias,
@@ -2670,6 +2671,200 @@ export class MessageBus {
     });
     this.audit.log("router_notification_config_updated", patch);
     return cfg;
+  }
+
+  updateBusConfig(patch: {
+    default_delivery_mode?: EffectiveDeliveryMode;
+    max_hops?: number;
+    apply_max_hops_to_active_threads?: boolean;
+    inline_body_limit_bytes?: number;
+    inline_batch_limit_bytes?: number;
+    poll_interval_ms?: number;
+    max_attempts?: number;
+    backoff_seconds?: number[];
+    as_user?: boolean;
+    spawn_model?: string;
+    external_busy_stale_seconds?: number;
+    ui_port?: number;
+    external_push_mode?: ExternalPushMode;
+    notify_on_held?: boolean;
+    notify_on_external_wake?: boolean;
+    notify_sound?: boolean;
+    notify_renudge_minutes?: number;
+    claude_wake_mode?: ClaudeWakeMode;
+    claude_permission_mode?: ClaudePermissionMode;
+    mirror_enabled?: boolean;
+    mirror_root_dir?: string;
+    mirror_default_channel?: string;
+    mirror_filename_template?: string;
+  }): { config: AppConfig; updated_active_threads: number } {
+    const cfg = this.getConfig();
+
+    if (patch.default_delivery_mode !== undefined) {
+      cfg.default_delivery_mode = patch.default_delivery_mode;
+    }
+    if (patch.max_hops !== undefined) {
+      if (!Number.isInteger(patch.max_hops) || patch.max_hops < 1 || patch.max_hops > 100) {
+        throw new BusError("INVALID_INPUT", "max_hops must be an integer between 1 and 100.");
+      }
+      cfg.max_hops = patch.max_hops;
+    }
+    if (patch.inline_body_limit_bytes !== undefined) {
+      if (
+        !Number.isInteger(patch.inline_body_limit_bytes) ||
+        patch.inline_body_limit_bytes < 256 ||
+        patch.inline_body_limit_bytes > 1_048_576
+      ) {
+        throw new BusError(
+          "INVALID_INPUT",
+          "inline_body_limit_bytes must be between 256 and 1048576.",
+        );
+      }
+      cfg.inline_body_limit_bytes = patch.inline_body_limit_bytes;
+    }
+    if (patch.inline_batch_limit_bytes !== undefined) {
+      if (
+        !Number.isInteger(patch.inline_batch_limit_bytes) ||
+        patch.inline_batch_limit_bytes < 512 ||
+        patch.inline_batch_limit_bytes > 2_097_152
+      ) {
+        throw new BusError(
+          "INVALID_INPUT",
+          "inline_batch_limit_bytes must be between 512 and 2097152.",
+        );
+      }
+      cfg.inline_batch_limit_bytes = patch.inline_batch_limit_bytes;
+    }
+
+    if (patch.poll_interval_ms !== undefined) {
+      if (
+        !Number.isInteger(patch.poll_interval_ms) ||
+        patch.poll_interval_ms < 200 ||
+        patch.poll_interval_ms > 60_000
+      ) {
+        throw new BusError(
+          "INVALID_INPUT",
+          "poll_interval_ms must be between 200 and 60000.",
+        );
+      }
+      cfg.router.poll_interval_ms = patch.poll_interval_ms;
+    }
+    if (patch.max_attempts !== undefined) {
+      if (
+        !Number.isInteger(patch.max_attempts) ||
+        patch.max_attempts < 1 ||
+        patch.max_attempts > 200
+      ) {
+        throw new BusError("INVALID_INPUT", "max_attempts must be between 1 and 200.");
+      }
+      cfg.router.max_attempts = patch.max_attempts;
+    }
+    if (patch.backoff_seconds !== undefined) {
+      if (
+        !Array.isArray(patch.backoff_seconds) ||
+        patch.backoff_seconds.length === 0 ||
+        !patch.backoff_seconds.every((n) => Number.isInteger(n) && n > 0 && n <= 3600)
+      ) {
+        throw new BusError(
+          "INVALID_INPUT",
+          "backoff_seconds must be a non-empty list of positive integers (1..3600).",
+        );
+      }
+      cfg.router.backoff_seconds = patch.backoff_seconds;
+    }
+    if (patch.as_user !== undefined) {
+      cfg.router.as_user = patch.as_user;
+    }
+    if (patch.spawn_model !== undefined) {
+      const trimmed = patch.spawn_model.trim();
+      if (!trimmed) {
+        throw new BusError("INVALID_INPUT", "spawn_model must not be empty.");
+      }
+      cfg.router.spawn_model = trimmed;
+    }
+    if (patch.external_busy_stale_seconds !== undefined) {
+      if (
+        !Number.isInteger(patch.external_busy_stale_seconds) ||
+        patch.external_busy_stale_seconds < 30 ||
+        patch.external_busy_stale_seconds > 86_400
+      ) {
+        throw new BusError(
+          "INVALID_INPUT",
+          "external_busy_stale_seconds must be between 30 and 86400.",
+        );
+      }
+      cfg.router.external_busy_stale_seconds = patch.external_busy_stale_seconds;
+    }
+    if (patch.ui_port !== undefined) {
+      if (
+        !Number.isInteger(patch.ui_port) ||
+        patch.ui_port < 0 ||
+        patch.ui_port > 65535
+      ) {
+        throw new BusError("INVALID_INPUT", "ui_port must be between 0 and 65535.");
+      }
+      cfg.router.ui_port = patch.ui_port;
+    }
+    if (patch.external_push_mode !== undefined) {
+      cfg.router.external_push_mode = patch.external_push_mode;
+    }
+    if (patch.notify_on_held !== undefined) {
+      cfg.router.notify_on_held = patch.notify_on_held;
+    }
+    if (patch.notify_on_external_wake !== undefined) {
+      cfg.router.notify_on_external_wake = patch.notify_on_external_wake;
+    }
+    if (patch.notify_sound !== undefined) {
+      cfg.router.notify_sound = patch.notify_sound;
+    }
+    if (patch.notify_renudge_minutes !== undefined) {
+      cfg.router.notify_renudge_minutes = patch.notify_renudge_minutes;
+    }
+    if (patch.claude_wake_mode !== undefined) {
+      cfg.router.claude_wake_mode = patch.claude_wake_mode;
+    }
+    if (patch.claude_permission_mode !== undefined) {
+      cfg.router.claude_permission_mode = patch.claude_permission_mode;
+    }
+
+    if (patch.mirror_enabled !== undefined) {
+      cfg.mirror.enabled = patch.mirror_enabled;
+    }
+    if (patch.mirror_root_dir !== undefined) {
+      const trimmed = patch.mirror_root_dir.trim();
+      cfg.mirror.root_dir = trimmed ? normalizePath(trimmed) : undefined;
+    }
+    if (patch.mirror_default_channel !== undefined) {
+      const trimmed = patch.mirror_default_channel.trim();
+      if (trimmed) cfg.mirror.default_channel = trimmed;
+    }
+    if (patch.mirror_filename_template !== undefined) {
+      const trimmed = patch.mirror_filename_template.trim();
+      if (trimmed) cfg.mirror.filename_template = trimmed;
+    }
+
+    writeFileSync(this.paths.configPath, `${JSON.stringify(cfg, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    let updatedActiveThreads = 0;
+    if (patch.apply_max_hops_to_active_threads && patch.max_hops !== undefined) {
+      const res = withImmediateTransaction(this.db, () =>
+        this.db
+          .prepare("UPDATE threads SET max_hops = ? WHERE archived_at IS NULL")
+          .run(cfg.max_hops),
+      );
+      updatedActiveThreads = Number(res.changes ?? 0);
+    }
+
+    this.audit.log("bus_config_updated", {
+      keys: Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined),
+      max_hops: cfg.max_hops,
+      updated_active_threads: updatedActiveThreads,
+    });
+
+    return { config: cfg, updated_active_threads: updatedActiveThreads };
   }
 
   /**
