@@ -530,6 +530,44 @@ async function handleExportAnalytics(format: "csv" | "json"): Promise<void> {
   }
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback for sandboxed iframes where navigator.clipboard is restricted
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function findMessageBodyById(msgId: string): string | null {
+  const fromInbox = state.threadDetail?.messages.find((i) => i.message.id === msgId);
+  if (fromInbox) return fromInbox.message.body;
+  const fromApproval = state.approvalThreadDetail?.messages.find(
+    (i) => i.message.id === msgId,
+  );
+  if (fromApproval) return fromApproval.message.body;
+  const fromHeld = state.snapshot?.held_messages.find((i) => i.message.id === msgId);
+  if (fromHeld) return fromHeld.message.body;
+  return null;
+}
+
 function showToast(
   text: string,
   isError = false,
@@ -1278,24 +1316,24 @@ function renderInboxTab(): string {
             </div>
             <div class="msg-body">${renderMarkdownLite(m.body)}</div>
             <div class="msg-foot">
-              <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <span>mode: <b>${esc(d.effective_mode)}</b></span>
-                ${d.acked_at && !isCancelled ? ` &middot; acked ${esc(relTime(d.acked_at))}` : ""}
-                ${d.approved_at ? ` &middot; approved by ${esc(d.approved_by ?? "owner")}` : ""}
-                ${item.mirror_path ? ` &middot; <button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
+                ${d.acked_at && !isCancelled ? `<span>&middot; acked ${esc(relTime(d.acked_at))}</span>` : ""}
+                ${d.approved_at ? `<span>&middot; approved by ${esc(d.approved_by ?? "owner")}</span>` : ""}
+                ${item.mirror_path ? `<button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
               </div>
-              ${
-                isHeld
-                  ? `<div style="display:flex;gap:6px">
-                      <button class="btn btn-sm btn-success" data-approve="${esc(m.id)}">Approve &amp; Dispatch</button>
-                      <button class="btn btn-sm btn-danger" data-dismiss="${esc(m.id)}">Dismiss</button>
-                    </div>`
-                  : remainingSec > 0
-                    ? `<div style="display:flex;gap:6px">
-                        <button class="btn btn-sm btn-danger" data-cancel-delayed="${esc(m.id)}">Undo Send</button>
-                      </div>`
-                    : ""
-              }
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                <button class="btn btn-sm" data-copy="${esc(m.id)}" title="Copy message ID (${esc(m.id)})">Copy ID</button>
+                <button class="btn btn-sm" data-copy-msg-body="${esc(m.id)}" title="Copy full message text">Copy Message</button>
+                ${
+                  isHeld
+                    ? `<button class="btn btn-sm btn-success" data-approve="${esc(m.id)}">Approve &amp; Dispatch</button>
+                       <button class="btn btn-sm btn-danger" data-dismiss="${esc(m.id)}">Dismiss</button>`
+                    : remainingSec > 0
+                      ? `<button class="btn btn-sm btn-danger" data-cancel-delayed="${esc(m.id)}">Undo Send</button>`
+                      : ""
+                }
+              </div>
             </div>
           </div>
         `;
@@ -1619,11 +1657,15 @@ function renderApprovalsTab(): string {
             </div>
             <div class="msg-body">${renderMarkdownLite(m.body)}</div>
             <div class="msg-foot">
-              <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <span>mode: <b>${esc(d.effective_mode)}</b></span>
-                ${item.mirror_path ? ` &middot; <button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
+                ${item.mirror_path ? `<button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
               </div>
-              <span class="mono" style="color:var(--warn-fg)">Blocked from ${esc(m.to_project)}</span>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-sm" data-copy="${esc(m.id)}" title="Copy message ID (${esc(m.id)})">Copy ID</button>
+                <button class="btn btn-sm" data-copy-msg-body="${esc(m.id)}" title="Copy full message text">Copy Message</button>
+                <span class="mono" style="color:var(--warn-fg)">Blocked from ${esc(m.to_project)}</span>
+              </div>
             </div>
           </div>
         `;
@@ -1665,7 +1707,11 @@ function renderApprovalsTab(): string {
                     ${d.approved_at ? ` &middot; approved by ${esc(d.approved_by ?? "owner")}` : ""}
                     ${item.mirror_path ? ` &middot; <button class="btn btn-sm" data-open-file="${esc(item.mirror_path)}">Open Memo .md</button>` : ""}
                   </div>
-                  <button class="btn btn-sm" data-toggle-approval-hop="${esc(m.id)}">Collapse</button>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <button class="btn btn-sm" data-copy="${esc(m.id)}" title="Copy message ID (${esc(m.id)})">Copy ID</button>
+                    <button class="btn btn-sm" data-copy-msg-body="${esc(m.id)}" title="Copy full message text">Copy Message</button>
+                    <button class="btn btn-sm" data-toggle-approval-hop="${esc(m.id)}">Collapse</button>
+                  </div>
                 </div>
               `
               : ""
@@ -2895,12 +2941,33 @@ function bindEvents(): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-copy]").forEach((el) => {
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
       const val = el.dataset.copy;
       if (val) {
-        void navigator.clipboard?.writeText(val).catch(() => {});
-        showToast(`Copied ${val}`);
+        void copyTextToClipboard(val).then((ok) => {
+          showToast(ok ? `Copied ${val}` : `Could not copy ${val}`, !ok);
+        });
       }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-copy-msg-body]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const msgId = el.dataset.copyMsgBody;
+      if (!msgId) return;
+      const body = findMessageBodyById(msgId);
+      if (body === null) {
+        showToast(`Message ${msgId} body not loaded.`, true);
+        return;
+      }
+      void copyTextToClipboard(body).then((ok) => {
+        showToast(
+          ok ? `Copied message ${msgId}` : `Could not copy message ${msgId}`,
+          !ok,
+        );
+      });
     });
   });
 
