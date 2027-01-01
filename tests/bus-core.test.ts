@@ -268,4 +268,80 @@ describe("Core MessageBus, routing, immutability, governance & mirror", () => {
     assert.ok(firstContent.includes("First memo body"));
     assert.ok(secondContent.includes("Second memo body"));
   });
+
+  it("implicitly acks prior received messages on reply without swallowing unseen concurrent mail, and supports owner markThreadRead", () => {
+    bus.registerOrTouchSession({
+      conversation_id: "conv-a1",
+      workspace_paths: ["/workspaces/suite/repo-a"],
+    });
+    bus.registerOrTouchSession({
+      conversation_id: "conv-b1",
+      workspace_paths: ["/workspaces/suite/repo-b"],
+    });
+
+    const m1 = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      to_conversation_id: "conv-b1",
+      topic: "multi-turn-ack",
+      body: "First request",
+    });
+    const m2 = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      to_conversation_id: "conv-b1",
+      thread_id: m1.message.thread_id,
+      ref_id: m1.message.id,
+      topic: "multi-turn-ack",
+      body: "Second follow-up (injected)",
+    });
+    // Inject m1 & m2 into conv-b1
+    bus.collectForHookInjection("conv-b1", ["/workspaces/suite/repo-b"]);
+
+    // Brand-new concurrent message arrives AFTER conv-b1 started replying (NOT injected yet)
+    const m3Unseen = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      to_conversation_id: "conv-b1",
+      thread_id: m1.message.thread_id,
+      ref_id: m1.message.id,
+      topic: "multi-turn-ack",
+      body: "Third concurrent message not yet seen by B",
+    });
+
+    // conv-b1 replies referencing m1 -> m1 & m2 (received) are implicitly acked, while m3Unseen stays pending!
+    const reply = bus.sendMessage({
+      conversation_id: "conv-b1",
+      to_project: "repo-a",
+      to_conversation_id: "conv-a1",
+      ref_id: m1.message.id,
+      topic: "multi-turn-ack",
+      status: "AGREED",
+      body: "Done!",
+    });
+
+    const st1 = bus.getDeliveryStatus(m1.message.id);
+    const st2 = bus.getDeliveryStatus(m2.message.id);
+    const st3 = bus.getDeliveryStatus(m3Unseen.message.id);
+    assert.equal(st1.delivery_state, "acked");
+    assert.equal(st1.ack_note, `Implicitly acknowledged by reply ${reply.message.id}`);
+    assert.equal(st2.delivery_state, "acked");
+    assert.equal(st3.delivery_state, "pending");
+
+    // Owner markThreadRead clears remaining non-held unread messages silently (m3Unseen + reply)
+    // while leaving any held_owner message untouched
+    const held = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      thread_id: m1.message.thread_id,
+      topic: "multi-turn-ack",
+      status: "NEEDS-OWNER",
+      body: "Needs owner approval",
+    });
+    const marked = bus.markThreadRead(m1.message.thread_id, "owner-ui");
+    assert.equal(marked.marked_read_count, 2);
+    assert.equal(marked.remaining_held_count, 1);
+    assert.equal(bus.getDeliveryStatus(m3Unseen.message.id).delivery_state, "acked");
+    assert.equal(bus.getDeliveryStatus(held.message.id).delivery_state, "held_owner");
+  });
 });

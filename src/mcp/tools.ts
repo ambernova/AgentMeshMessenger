@@ -1009,6 +1009,27 @@ export function createMessengerMcpServer(
   );
 
   server.registerTool(
+    "app_mark_thread_read",
+    {
+      title: "Mark Thread Read (Owner)",
+      description:
+        "App-only: Silently mark all non-held unread deliveries in a thread as acked without appending a message or waking any agent.",
+      inputSchema: {
+        thread_id: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = withBus((bus) => bus.markThreadRead(args.thread_id, "owner-ui"));
+        return formatSuccess(res);
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "app_close_thread_silently",
     {
       title: "Close Thread Silently (Owner)",

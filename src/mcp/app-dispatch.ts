@@ -82,6 +82,9 @@ const APP_TOOL_SCHEMAS = {
     thread_id: z.string().min(1),
     archived: z.boolean(),
   }),
+  app_mark_thread_read: z.object({
+    thread_id: z.string().min(1),
+  }),
   app_close_thread_silently: z.object({
     thread_id: z.string().min(1),
     note: z.string().max(500).optional(),
@@ -358,6 +361,11 @@ export async function executeAppTool(
           : bus.unarchiveThread(args.thread_id, "owner-ui"),
       );
       return { thread };
+    }
+
+    case "app_mark_thread_read": {
+      const args = APP_TOOL_SCHEMAS.app_mark_thread_read.parse(parsedObj);
+      return withBus((bus) => bus.markThreadRead(args.thread_id, "owner-ui"));
     }
 
     case "app_close_thread_silently": {

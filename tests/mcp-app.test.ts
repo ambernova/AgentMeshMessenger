@@ -90,10 +90,11 @@ describe("Phase 3 MCP App Unified Inbox UI", () => {
 
       // Verify all app_* tools strictly have visibility: ["app"]
       const appTools = tools.filter((t) => t.name.startsWith("app_"));
-      assert.equal(appTools.length, 19);
+      assert.equal(appTools.length, 20);
       assert.ok(appTools.some((t) => t.name === "app_search_messages"));
       assert.ok(appTools.some((t) => t.name === "app_set_external_push_config"));
       assert.ok(appTools.some((t) => t.name === "app_update_bus_config"));
+      assert.ok(appTools.some((t) => t.name === "app_mark_thread_read"));
       assert.ok(appTools.some((t) => t.name === "app_close_thread_silently"));
       for (const t of appTools) {
         assert.deepEqual(

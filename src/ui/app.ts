@@ -997,6 +997,24 @@ async function handleArchiveThread(threadId: string, archived: boolean): Promise
   }
 }
 
+async function handleMarkThreadRead(threadId: string): Promise<void> {
+  try {
+    const res = await callAppTool<{
+      thread_id: string;
+      marked_read_count: number;
+      remaining_held_count: number;
+    }>("app_mark_thread_read", { thread_id: threadId });
+    showToast(
+      res.marked_read_count > 0
+        ? `Marked ${res.marked_read_count} message(s) read in ${threadId}.`
+        : `No unread non-held messages in ${threadId}.`,
+    );
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
 async function handleCloseThreadSilently(threadId: string): Promise<void> {
   try {
     const res = await callAppTool<{ message_id: string; settled_pending_count: number }>(
@@ -1289,6 +1307,11 @@ function renderInboxTab(): string {
         ? latestMsg.from_project
         : latestMsg?.to_project ?? projects[0] ?? "";
 
+    const unreadNonHeldCount = td.messages.filter(
+      (item) =>
+        item.delivery.state === "pending" || item.delivery.state === "dispatched",
+    ).length;
+
     const msgCards = [...td.messages]
       .reverse()
       .map((item) => {
@@ -1296,6 +1319,11 @@ function renderInboxTab(): string {
         const d = item.delivery;
         const isHeld = d.state === "held_owner";
         const isCancelled = Boolean(d.cancelled_at);
+        const isImplicitReplyAck = Boolean(
+          d.state === "acked" &&
+            d.ack_note &&
+            d.ack_note.startsWith("Implicitly acknowledged by reply "),
+        );
         const remainingSec =
           d.state === "pending" && d.deliver_after
             ? Math.max(0, Math.ceil((Date.parse(d.deliver_after) - Date.now()) / 1000))
@@ -1311,7 +1339,9 @@ function renderInboxTab(): string {
                   ${
                     isCancelled
                       ? `<span class="badge state-failed">CANCELLED</span>`
-                      : `<span class="badge state-${esc(d.state)}">${esc(d.state)}</span>`
+                      : isImplicitReplyAck
+                        ? `<span class="badge state-acked" title="${esc(d.ack_note ?? "")}">acked (via reply)</span>`
+                        : `<span class="badge state-${esc(d.state)}">${esc(d.state)}</span>`
                   }
                   ${remainingSec > 0 ? `<span class="badge state-held_owner">sending in ${remainingSec}s</span>` : ""}
                   ${d.hold_reason && !isCancelled ? `<span class="badge state-held_owner">${esc(d.hold_reason)}</span>` : ""}
@@ -1356,6 +1386,11 @@ function renderInboxTab(): string {
           ${
             state.canUpdateContext
               ? `<button class="btn btn-sm" id="btn-attach-thread">Attach to Chat</button>`
+              : ""
+          }
+          ${
+            unreadNonHeldCount > 0
+              ? `<button class="btn btn-sm" data-mark-thread-read="${esc(td.thread.thread_id)}" title="Silently mark all non-held unread messages in this thread as read (no agent notification)">Mark Read (${unreadNonHeldCount})</button>`
               : ""
           }
           ${
@@ -2870,6 +2905,13 @@ function bindEvents(): void {
       const tid = el.dataset.archiveThread;
       const next = el.dataset.archiveNext === "true";
       if (tid) void handleArchiveThread(tid, next);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-mark-thread-read]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tid = el.dataset.markThreadRead;
+      if (tid) void handleMarkThreadRead(tid);
     });
   });
 

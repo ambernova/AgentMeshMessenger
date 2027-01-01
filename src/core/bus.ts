@@ -1159,11 +1159,12 @@ export class MessageBus {
     const persisted = withImmediateTransaction(this.db, () => {
       let threadId = input.thread_id?.trim() || "";
       let refId = input.ref_id?.trim() || null;
+      let refSeq: number | null = null;
 
       if (refId) {
         const parentMsg = this.db
-          .prepare("SELECT id, thread_id FROM messages WHERE id = ?")
-          .get(refId) as { id: string; thread_id: string } | undefined;
+          .prepare("SELECT id, seq, thread_id FROM messages WHERE id = ?")
+          .get(refId) as { id: string; seq: number; thread_id: string } | undefined;
         if (!parentMsg) {
           throw new BusError("REF_NOT_FOUND", `Referenced message '${refId}' does not exist.`);
         }
@@ -1174,6 +1175,7 @@ export class MessageBus {
           );
         }
         threadId = parentMsg.thread_id;
+        refSeq = parentMsg.seq;
       }
 
       let hopCount = 0;
@@ -1282,6 +1284,66 @@ export class MessageBus {
           now,
         );
 
+      // Implicitly acknowledge earlier non-held deliveries on this thread addressed to the
+      // replying session (strictly guarded to messages <= ref_id or already injected into
+      // this session so brand-new concurrent messages are never swallowed, and never touching held_owner).
+      const implicitlyAckedIds: string[] = [];
+      if (hopCount > 0) {
+        const eligibleRows = this.db
+          .prepare(
+            `SELECT m.id
+             FROM messages m
+             JOIN deliveries d ON d.message_id = m.id
+             WHERE m.thread_id = ?
+               AND m.seq < ?
+               AND m.from_conversation_id != ?
+               AND d.state IN ('pending', 'dispatched')
+               AND (
+                 d.target_conversation_id = ?
+                 OR (d.target_conversation_id IS NULL AND d.to_project = ?)
+               )
+               AND (
+                 (? IS NOT NULL AND m.seq <= ?)
+                 OR EXISTS (
+                   SELECT 1 FROM injection_receipts ir
+                   WHERE ir.message_id = m.id
+                     AND ir.conversation_id = ?
+                     AND ir.kind = 'message'
+                 )
+               )`,
+          )
+          .all(
+            threadId,
+            seq,
+            input.conversation_id,
+            input.conversation_id,
+            fromProject,
+            refSeq,
+            refSeq,
+            input.conversation_id,
+          ) as Array<{ id: string }>;
+
+        if (eligibleRows.length > 0) {
+          const implicitNote = `Implicitly acknowledged by reply ${msgId}`;
+          const updStmt = this.db.prepare(
+            `UPDATE deliveries
+             SET state = 'acked',
+                 next_attempt_at = NULL,
+                 acked_at = COALESCE(acked_at, ?),
+                 acked_by_conversation_id = COALESCE(acked_by_conversation_id, ?),
+                 ack_note = COALESCE(ack_note, ?),
+                 updated_at = ?
+             WHERE message_id = ? AND state IN ('pending', 'dispatched')`,
+          );
+          for (const row of eligibleRows) {
+            const r = updStmt.run(now, input.conversation_id, implicitNote, now, row.id);
+            if (Number(r.changes) > 0) {
+              implicitlyAckedIds.push(row.id);
+            }
+          }
+        }
+      }
+
       // Touch sender session last_seen_at
       this.db
         .prepare("UPDATE sessions SET last_seen_at = ? WHERE conversation_id = ?")
@@ -1290,36 +1352,47 @@ export class MessageBus {
       const joined = this.db
         .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
         .get(msgId) as unknown as JoinedMessageRow;
-      return mapJoinedRow(joined);
+      return { record: mapJoinedRow(joined), implicitlyAckedIds };
     });
+
+    const persistedRecord = persisted.record;
 
     // 3. Optional append-only Markdown mirror
     let mirrorPath: string | null = null;
     if (config.mirror.enabled && config.mirror.root_dir) {
-      mirrorPath = writeAppendOnlyMarkdown(persisted.message, config);
+      mirrorPath = writeAppendOnlyMarkdown(persistedRecord.message, config);
       this.db
         .prepare(
           "INSERT INTO mirror_records (message_id, file_path, mirrored_at) VALUES (?, ?, ?)",
         )
-        .run(persisted.message.id, mirrorPath, new Date().toISOString());
+        .run(persistedRecord.message.id, mirrorPath, new Date().toISOString());
+    }
+
+    if (persisted.implicitlyAckedIds.length > 0) {
+      this.audit.log("messages_implicitly_acked_on_reply", {
+        reply_message_id: persistedRecord.message.id,
+        thread_id: persistedRecord.message.thread_id,
+        conversation_id: input.conversation_id,
+        acked_message_ids: persisted.implicitlyAckedIds,
+      });
     }
 
     this.audit.log("message_sent", {
-      message_id: persisted.message.id,
-      thread_id: persisted.message.thread_id,
+      message_id: persistedRecord.message.id,
+      thread_id: persistedRecord.message.thread_id,
       from_project: fromProject,
       to_project: toProject,
       status,
-      hop_count: persisted.message.hop_count,
+      hop_count: persistedRecord.message.hop_count,
       effective_mode: effectiveMode,
-      delivery_state: persisted.delivery.state,
-      hold_reason: persisted.delivery.hold_reason,
+      delivery_state: persistedRecord.delivery.state,
+      hold_reason: persistedRecord.delivery.hold_reason,
       mirrored: Boolean(mirrorPath),
     });
 
     return {
-      message: persisted.message,
-      delivery: persisted.delivery,
+      message: persistedRecord.message,
+      delivery: persistedRecord.delivery,
       mirror_path: mirrorPath,
     };
   }
@@ -3922,6 +3995,69 @@ export class MessageBus {
       unarchived_by: unarchivedBy,
     });
     return updated;
+  }
+
+  /**
+   * OWNER-ONLY: Silently marks all non-held unread (`pending`/`dispatched`) deliveries
+   * in a thread as `acked` without appending any new message or notifying any agent.
+   * Leaves `held_owner` deliveries untouched so owner approval gates remain enforced.
+   */
+  markThreadRead(
+    threadId: string,
+    actor = "owner-ui",
+  ): {
+    thread_id: string;
+    marked_read_count: number;
+    remaining_held_count: number;
+  } {
+    const now = new Date().toISOString();
+    const res = withImmediateTransaction(this.db, () => {
+      const thread = this.db
+        .prepare("SELECT thread_id FROM threads WHERE thread_id = ?")
+        .get(threadId) as { thread_id: string } | undefined;
+      if (!thread) {
+        throw new BusError("THREAD_NOT_FOUND", `Thread '${threadId}' not found.`);
+      }
+
+      const upd = this.db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'acked',
+               next_attempt_at = NULL,
+               acked_at = COALESCE(acked_at, ?),
+               acked_by_conversation_id = COALESCE(acked_by_conversation_id, ?),
+               ack_note = COALESCE(ack_note, 'Marked read by owner'),
+               updated_at = ?
+           WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?)
+             AND state IN ('pending', 'dispatched')`,
+        )
+        .run(now, actor, now, threadId);
+
+      const heldRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS c
+           FROM messages m
+           JOIN deliveries d ON d.message_id = m.id
+           WHERE m.thread_id = ? AND d.state = 'held_owner'`,
+        )
+        .get(threadId) as { c: number };
+
+      return {
+        thread_id: threadId,
+        marked_read_count: Number(upd.changes ?? 0),
+        remaining_held_count: heldRow.c,
+      };
+    });
+
+    if (res.marked_read_count > 0) {
+      this.audit.log("thread_marked_read", {
+        thread_id: threadId,
+        actor,
+        marked_read_count: res.marked_read_count,
+        remaining_held_count: res.remaining_held_count,
+      });
+    }
+    return res;
   }
 
   /**
