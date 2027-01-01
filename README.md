@@ -82,7 +82,7 @@ Live session roster across **Antigravity (`AGY`)**, **Claude Code (`Claude`)**, 
 | Client | Integration | Delivery | Governance & UI |
 | :--- | :--- | :--- | :--- |
 | **Google Antigravity** (Desktop & CLI) | Native plugin (`plugin.json`, MCP, `SessionStart`/`PreInvocation` hooks, `/inbox` skill) | **Active Push Sidecar** + Passive Hooks | Embedded MCP App UI (sidebar + side pane) + `ui` / `stats` CLI |
-| **Claude Code** (CLI, Desktop Code tab, IDE) | Native plugin (`.claude-plugin/plugin.json`, `.mcp.json`, `SessionStart`/`UserPromptSubmit` hooks, `agent-mesh` skill) | Passive Hooks + Pull *(Any → AGY gets Active Push!)* | Locked-down `--agent-only` tools · Owner UI via `ui` / AGY |
+| **Claude Code** (CLI, Desktop Code tab, IDE) | Native plugin (`.claude-plugin/plugin.json`, `.mcp.json`, `SessionStart`/`UserPromptSubmit`/`Stop`/`SessionEnd` hooks, `agent-mesh` skill) | **In-Place `asyncRewake` Wake** + Passive Hooks *(zero CLI forks; 24h idle window with OS banner fallback)* | Locked-down `--agent-only` tools · Exact `CLAUDE_CODE_SESSION_ID` binding · Owner UI via `ui` / AGY |
 | **OpenAI Codex** (CLI & Desktop App) | Native plugin (`plugin.json`, `mcp.json`, `hooks.toml`, `$agent-mesh` skill) | Passive Hooks + Pull *(Any → AGY gets Active Push!)* | Locked-down `--agent-only` tools · Owner UI via `ui` / AGY |
 | **Claude Desktop (Chat) / Cursor / MCP** | Locked-down Stdio MCP (`setup-client <target>`) | Pull (`bus_inbox`) *(Any → AGY gets Active Push!)* | Locked-down `--agent-only` tools · Owner UI via `ui` / AGY |
 
@@ -134,6 +134,8 @@ node dist/cli.mjs install-sidecar
   claude plugin marketplace add ./dist/plugins/claude-marketplace
   claude plugin install agent-mesh-messenger@agent-mesh-messenger-local
   ```
+  - **Autonomous Wake (`asyncRewake`):** When `external_push_mode` is set to `wake` (globally or per-project), Claude Code's `SessionStart` and `Stop` hooks run a single leased background waiter (`timeout: 86400`, 24 hours) that wakes the idle session in place via exit code `2` with no duplicate CLI forks. **Known limit:** a session left idle for more than 24 hours stops listening until its next turn; whenever no live waiter is active, the Push Router automatically falls back to a native OS notification banner (`AgentMeshTray` on macOS).
+  - **Reload note:** `/reload-plugins` updates hooks, but restarting Claude Desktop (or starting a new session) is required to restart an already-running MCP server process.
 - **OpenAI Codex (CLI & Desktop App):**
   ```bash
   codex plugin marketplace add ./dist/plugins/codex-marketplace

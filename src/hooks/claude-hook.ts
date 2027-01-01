@@ -213,6 +213,7 @@ async function runWakeWaiter(
               client_type: claimed.session.client_type,
               title: claimed.session.title,
             },
+            claimed.ack_token,
           );
           try {
             writeFdSync(2, wakeText);

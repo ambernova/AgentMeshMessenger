@@ -253,6 +253,13 @@ const MIGRATIONS: Migration[] = [
         ON wake_waiters (heartbeat_at);
     `,
   },
+  {
+    version: 10,
+    name: "injection_receipt_ack_token",
+    sql: `
+      ALTER TABLE injection_receipts ADD COLUMN ack_token TEXT;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

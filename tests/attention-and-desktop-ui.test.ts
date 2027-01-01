@@ -516,7 +516,8 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       });
       assert.equal(otherInbox.messages.length, 0);
 
-      // Finding 5 (recipient-scoped bus_ack): non-recipient cannot ack targeted message
+      // Finding 5 + Condition #2 (recipient-scoped bus_ack with per-delivery ack_token):
+      // 1. Non-recipient in same project without ack_token is blocked
       const unauthAck = bus.ackMessages({
         conversation_id: otherClaudeId,
         message_ids: [targeted.message.id],
@@ -524,6 +525,68 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       assert.deepEqual(unauthAck.acked_ids, []);
       assert.deepEqual(unauthAck.unauthorized_ids, [targeted.message.id]);
       assert.equal(bus.getDeliveryStatus(targeted.message.id).delivery_state, "pending");
+
+      // 2. When CLAUDE_CODE_SESSION_ID is absent, a synthetic MCP fallback connection can
+      // acknowledge a message injected into its native hook session ONLY with the per-delivery
+      // ack_token printed by the hook — never by folder matching and never cross-project.
+      const synthFallbackId = "claude-code-25372650";
+      bus.registerOrTouchSession({
+        conversation_id: synthFallbackId,
+        workspace_paths: [mainRepoDir],
+        cwd: mainRepoDir,
+        client_type: "claude-code",
+      });
+      const targetedForAckToken = bus.sendMessage({
+        conversation_id: sender.conversation_id,
+        to_project: "protostar",
+        to_conversation_id: claudeConvId,
+        topic: "synthetic-ack-token-test",
+        body: "Verify synthetic MCP fallback ack via per-delivery ack_token.",
+        delivery_mode: "push",
+      });
+      const injected = bus.collectForHookInjection(
+        claudeConvId,
+        [wtDir],
+        wtDir,
+        null,
+        "claude-code",
+        { exclusiveClaim: true, reactivateArchived: true },
+      );
+      assert.ok(injected.ack_token, "external hook injection must mint a per-delivery ack_token");
+      // Without token -> blocked
+      assert.deepEqual(
+        bus.ackMessages({
+          conversation_id: synthFallbackId,
+          message_ids: [targetedForAckToken.message.id],
+        }).unauthorized_ids,
+        [targetedForAckToken.message.id],
+      );
+      // Wrong token from another session in same folder -> blocked
+      assert.deepEqual(
+        bus.ackMessages({
+          conversation_id: otherClaudeId,
+          message_ids: [targetedForAckToken.message.id],
+          ack_token: "deadbeef0000",
+        }).unauthorized_ids,
+        [targetedForAckToken.message.id],
+      );
+      // Cross-project even WITH valid token -> blocked
+      assert.deepEqual(
+        bus.ackMessages({
+          conversation_id: sender.conversation_id,
+          message_ids: [targetedForAckToken.message.id],
+          ack_token: injected.ack_token!,
+        }).unauthorized_ids,
+        [targetedForAckToken.message.id],
+      );
+      // Synthetic fallback in same project WITH valid ack_token -> succeeds!
+      const validTokenAck = bus.ackMessages({
+        conversation_id: synthFallbackId,
+        message_ids: [targetedForAckToken.message.id],
+        ack_token: injected.ack_token!,
+      });
+      assert.deepEqual(validTokenAck.acked_ids, [targetedForAckToken.message.id]);
+      assert.deepEqual(validTokenAck.unauthorized_ids, []);
 
       // Finding 1 (SessionEnd -> SessionStart resume): SessionEnd archives & disables accept_incoming;
       // SessionStart reactivates it while preserving deliberate owner opt-out

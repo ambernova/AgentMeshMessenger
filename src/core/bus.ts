@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -170,6 +170,8 @@ export interface AckInput {
   conversation_id: string;
   message_ids: string[];
   note?: string;
+  /** Optional one-time capability token from hook/wake injection for synthetic MCP fallback sessions. */
+  ack_token?: string;
 }
 
 export interface AckResult {
@@ -192,6 +194,8 @@ export interface PreInvocationCheckResult {
   needs_identity_injection: boolean;
   deliverable_messages: MessageWithDelivery[];
   claimed_deliveries: ClaimedDeliveryRollback[];
+  /** One-time receipt token recorded on injection_receipts for synthetic MCP fallback acking. */
+  ack_token?: string | null;
   held_messages: Array<{
     id: string;
     thread_id: string;
@@ -1808,9 +1812,30 @@ export class MessageBus {
           continue;
         }
         const wrongProject = joined.d_to_project !== session.project_alias;
-        const wrongTarget =
+        let wrongTarget =
           Boolean(joined.d_target_conversation_id) &&
           joined.d_target_conversation_id !== input.conversation_id;
+        // Condition #2: when CLAUDE_CODE_SESSION_ID is absent, a synthetic MCP fallback
+        // session can safely acknowledge messages delivered to its hook session by
+        // presenting the per-delivery ack_token printed in its hook/wake output — no cwd matching.
+        if (!wrongProject && wrongTarget && input.ack_token?.trim() && joined.d_target_conversation_id) {
+          const receiptRow = this.db
+            .prepare(
+              `SELECT ack_token FROM injection_receipts
+               WHERE message_id = ?
+                 AND conversation_id = ?
+                 AND kind = 'message'
+                 AND ack_token IS NOT NULL`,
+            )
+            .get(msgId, joined.d_target_conversation_id) as { ack_token: string } | undefined;
+          if (receiptRow?.ack_token) {
+            const expected = Buffer.from(receiptRow.ack_token, "utf8");
+            const provided = Buffer.from(input.ack_token.trim(), "utf8");
+            if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
+              wrongTarget = false;
+            }
+          }
+        }
         if (wrongProject || wrongTarget) {
           unauthorized_ids.push(msgId);
           continue;
@@ -1965,6 +1990,11 @@ export class MessageBus {
     const now = new Date().toISOString();
     const needsIdentity = session.identity_injected_at === null;
 
+    const batchAckToken =
+      session.client_type && session.client_type !== "antigravity"
+        ? randomBytes(6).toString("hex")
+        : null;
+
     const { deliverable, claimed, held } = withImmediateTransaction(this.db, () => {
       if (needsIdentity) {
         this.db
@@ -2016,8 +2046,8 @@ export class MessageBus {
         .all(...deliverableParams) as unknown as JoinedMessageRow[];
 
       const insertReceipt = this.db.prepare(
-        `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
-         VALUES (?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at, ack_token)
+         VALUES (?, ?, ?, ?, ?)`,
       );
       const claimUntargetedStmt = this.db.prepare(
         `UPDATE deliveries
@@ -2056,7 +2086,7 @@ export class MessageBus {
           markDispatchedStmt.run(now, now, row.m_id);
         }
 
-        insertReceipt.run(row.m_id, conversationId, "message", now);
+        insertReceipt.run(row.m_id, conversationId, "message", now, batchAckToken);
         claimedRollbacks.push({
           message_id: row.m_id,
           was_untargeted: shouldClaimExclusive,
@@ -2090,7 +2120,7 @@ export class MessageBus {
         .all(session.project_alias, conversationId) as unknown as JoinedMessageRow[];
 
       for (const row of heldRows) {
-        insertReceipt.run(row.m_id, conversationId, "held_banner", now);
+        insertReceipt.run(row.m_id, conversationId, "held_banner", now, null);
       }
 
       return {
@@ -2117,6 +2147,7 @@ export class MessageBus {
       needs_identity_injection: needsIdentity,
       deliverable_messages: deliverable,
       claimed_deliveries: claimed,
+      ack_token: deliverable.length > 0 ? batchAckToken : null,
       held_messages: held.map((h) => ({
         id: h.m_id,
         thread_id: h.m_thread_id,
@@ -2191,9 +2222,11 @@ export class MessageBus {
     session: SessionRecord;
     messages: MessageWithDelivery[];
     claimed: ClaimedDeliveryRollback[];
+    ack_token: string;
   } | null {
     const config = this.getConfig();
     const now = new Date().toISOString();
+    const ackToken = randomBytes(6).toString("hex");
 
     return withImmediateTransaction(this.db, () => {
       const sessRow = this.db
@@ -2253,8 +2286,8 @@ export class MessageBus {
       }
 
       const insertReceipt = this.db.prepare(
-        `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
-         VALUES (?, ?, 'message', ?)`,
+        `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at, ack_token)
+         VALUES (?, ?, 'message', ?, ?)`,
       );
       const claimUntargetedStmt = this.db.prepare(
         `UPDATE deliveries
@@ -2291,7 +2324,7 @@ export class MessageBus {
           markDispatchedStmt.run(now, now, row.m_id);
         }
 
-        insertReceipt.run(row.m_id, conversationId, now);
+        insertReceipt.run(row.m_id, conversationId, now, ackToken);
         claimedRollbacks.push({
           message_id: row.m_id,
           was_untargeted: wasUntargeted,
@@ -2321,6 +2354,7 @@ export class MessageBus {
         session,
         messages: claimedMessages,
         claimed: claimedRollbacks,
+        ack_token: ackToken,
       };
     });
   }

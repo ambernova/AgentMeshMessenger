@@ -418,6 +418,14 @@ export function createMessengerMcpServer(
         .max(500)
         .optional()
         .describe("Optional short acknowledgment note."),
+      ack_token: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe(
+          "Optional per-delivery receipt token printed by lifecycle/wake hooks, allowing a synthetic MCP fallback connection to acknowledge its own delivered messages safely without folder matching.",
+        ),
     },
     async (args) => {
       try {
