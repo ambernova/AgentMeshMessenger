@@ -227,7 +227,7 @@ interface SearchMessagesPayload {
 }
 
 type ActiveTab = "inbox" | "approvals" | "sessions" | "analytics" | "audit";
-type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER" | "ARCHIVED";
+type StatusFilter = "ALL" | "UNREAD" | "OPEN" | "PROPOSED" | "AGREED" | "NEEDS-OWNER" | "CLOSED" | "ARCHIVED";
 type DatePreset = "TODAY" | "THIS_WEEK" | "THIS_MONTH" | "CUSTOM" | "ALL";
 
 const state = {
@@ -1219,6 +1219,7 @@ function renderInboxTab(): string {
     "PROPOSED",
     "AGREED",
     "NEEDS-OWNER",
+    "CLOSED",
     "ARCHIVED",
   ];
   const datePresets: Array<{ id: DatePreset; label: string }> = [
@@ -1376,6 +1377,13 @@ function renderInboxTab(): string {
       })
       .join("");
 
+    const isThreadClosed =
+      latestMsg?.status === "CLOSED" ||
+      (latestMsg?.topic.startsWith("ack:") &&
+        [...td.messages]
+          .reverse()
+          .find((item) => !item.message.topic.startsWith("ack:"))?.message.status === "CLOSED");
+
     detailHtml = `
       <div class="detail-header">
         <div>
@@ -1394,7 +1402,7 @@ function renderInboxTab(): string {
               : ""
           }
           ${
-            latestMsg?.status !== "CLOSED"
+            !isThreadClosed
               ? `<button class="btn btn-sm" data-close-thread-silent="${esc(td.thread.thread_id)}" title="Mark CLOSED and settle pending deliveries without notifying or waking any agent">Close Silently</button>`
               : ""
           }

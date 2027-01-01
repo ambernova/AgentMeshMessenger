@@ -1982,12 +1982,20 @@ export class MessageBus {
           const notifDeliveryId = `DLV-${randomUUID().slice(0, 8)}`;
           const notifIdemKey = `${notifMsgId}:${joined.m_from_project}:${joined.m_from_conversation_id}`;
 
+          const latestStatusRow = this.db
+            .prepare(
+              "SELECT status FROM messages WHERE thread_id = ? ORDER BY seq DESC LIMIT 1",
+            )
+            .get(joined.m_thread_id) as { status: MessageStatus } | undefined;
+          const notifStatus: MessageStatus =
+            latestStatusRow?.status === "CLOSED" ? "CLOSED" : "AGREED";
+
           this.db
             .prepare(
               `INSERT INTO messages (
                 seq, id, thread_id, ref_id, from_project, from_conversation_id,
                 to_project, to_conversation_id, to_role, topic, status, body, hop_count, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'AGREED', ?, 0, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)`,
             )
             .run(
               notifSeq,
@@ -1999,6 +2007,7 @@ export class MessageBus {
               joined.m_from_project,
               joined.m_from_conversation_id,
               notifTopic,
+              notifStatus,
               notifBody,
               now,
             );
@@ -2987,6 +2996,20 @@ export class MessageBus {
         }
       }
 
+      // Preserve CLOSED if a trailing automatic `ack:*` receipt was appended after a CLOSED message
+      let effectiveLatestStatus: MessageStatus = latest.m_status;
+      if (latest.m_topic.startsWith("ack:") && latest.m_status === "AGREED") {
+        for (let i = rows.length - 2; i >= 0; i--) {
+          const prev = rows[i]!;
+          if (!prev.m_topic.startsWith("ack:")) {
+            if (prev.m_status === "CLOSED") {
+              effectiveLatestStatus = "CLOSED";
+            }
+            break;
+          }
+        }
+      }
+
       const preview = latest.m_body.trim().replace(/\s+/g, " ").slice(0, 140);
       summaries.push({
         thread_id: thread.thread_id,
@@ -3007,7 +3030,7 @@ export class MessageBus {
         latest_from_title: latestEnriched.from_session_title ?? null,
         latest_to_client: latestEnriched.to_client_type ?? null,
         latest_to_title: latestEnriched.to_session_title ?? null,
-        latest_status: latest.m_status,
+        latest_status: effectiveLatestStatus,
         latest_delivery_state: latest.d_state,
         latest_preview: preview + (latest.m_body.trim().length > 140 ? "..." : ""),
         participants: Array.from(participants),

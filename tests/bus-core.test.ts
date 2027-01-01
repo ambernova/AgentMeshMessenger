@@ -343,5 +343,51 @@ describe("Core MessageBus, routing, immutability, governance & mirror", () => {
     assert.equal(marked.remaining_held_count, 1);
     assert.equal(bus.getDeliveryStatus(m3Unseen.message.id).delivery_state, "acked");
     assert.equal(bus.getDeliveryStatus(held.message.id).delivery_state, "held_owner");
+
+    // Trailing notify_on_ack receipt on a CLOSED thread preserves CLOSED status
+    const openNotify = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      to_conversation_id: "conv-b1",
+      topic: "close-preserves-status",
+      body: "Please close this thread.",
+      notify_on_ack: true,
+    });
+    bus.sendMessage({
+      conversation_id: "conv-b1",
+      to_project: "repo-a",
+      to_conversation_id: "conv-a1",
+      ref_id: openNotify.message.id,
+      topic: "close-preserves-status",
+      status: "CLOSED",
+      body: "Closing now.",
+    });
+    // Explicitly send another notify_on_ack message on a fresh closed thread where ack happens after CLOSED
+    const req2 = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      to_conversation_id: "conv-b1",
+      topic: "close-then-ack",
+      body: "Close then ack.",
+      notify_on_ack: true,
+    });
+    bus.sendMessage({
+      conversation_id: "conv-b1",
+      to_project: "repo-a",
+      to_conversation_id: "conv-a1",
+      thread_id: req2.message.thread_id,
+      topic: "close-then-ack",
+      status: "CLOSED",
+      body: "Done and closed.",
+    });
+    const ackAfterClose = bus.ackMessages({
+      conversation_id: "conv-b1",
+      message_ids: [req2.message.id],
+    });
+    assert.equal(ackAfterClose.notification_message_ids.length, 1);
+    const closedThreadSummary = bus
+      .listThreadSummaries(200)
+      .find((t) => t.thread_id === req2.message.thread_id);
+    assert.equal(closedThreadSummary?.latest_status, "CLOSED");
   });
 });
