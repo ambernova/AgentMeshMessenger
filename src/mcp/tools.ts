@@ -119,7 +119,7 @@ export function createMessengerMcpServer(
 ): McpServer {
   const server = new McpServer({
     name: "agy-messenger-bus",
-    version: "0.1.0",
+    version: "0.5.0",
   });
 
   const boundId = options.boundConversationId;
