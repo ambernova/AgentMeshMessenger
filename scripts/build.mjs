@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -6,6 +7,23 @@ const rootDir = resolve(import.meta.dirname, "..");
 const distDir = join(rootDir, "dist");
 const pluginDistDir = join(distDir, "plugin");
 const pluginBinDir = join(pluginDistDir, "bin");
+
+const pkgJson = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8"));
+const pkgVersion = typeof pkgJson.version === "string" ? pkgJson.version : "0.0.0";
+let buildCommit = "";
+try {
+  buildCommit = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
+} catch {
+  buildCommit = "";
+}
+const buildDefines = {
+  __APP_VERSION__: JSON.stringify(pkgVersion),
+  __BUILD_COMMIT__: JSON.stringify(buildCommit),
+};
 
 mkdirSync(distDir, { recursive: true });
 mkdirSync(pluginBinDir, { recursive: true });
@@ -16,6 +34,7 @@ const commonConfig = {
   target: "node22",
   format: "esm",
   sourcemap: true,
+  define: buildDefines,
   // Keep Node built-ins (including node:sqlite) external
   external: ["node:*"],
   banner: {
@@ -88,6 +107,7 @@ if (existsSync(uiEntry) && existsSync(uiCssPath) && existsSync(uiTemplatePath)) 
     format: "esm",
     minify: true,
     write: false,
+    define: buildDefines,
     entryPoints: [uiEntry],
   });
   const jsCode = uiBuild.outputFiles[0]?.text ?? "";
@@ -209,7 +229,7 @@ writeFileSync(
           repository: "https://github.com/ambernova/AgentMeshMessenger",
           description:
             "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
-          version: "0.4.0",
+          version: pkgVersion,
         },
       ],
     },

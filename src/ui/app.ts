@@ -291,8 +291,14 @@ let standaloneTheme: "light" | "dark" =
     ? "dark"
     : "light";
 
+declare const __APP_VERSION__: string | undefined;
+declare const __BUILD_COMMIT__: string | undefined;
+
+const APP_VERSION = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.4.0";
+const BUILD_COMMIT = typeof __BUILD_COMMIT__ === "string" ? __BUILD_COMMIT__ : "";
+
 const app = new App(
-  { name: "agy-messenger-inbox", version: "0.4.0" },
+  { name: "agy-messenger-inbox", version: APP_VERSION },
   { availableDisplayModes: ["inline", "fullscreen"] },
 );
 
@@ -2214,6 +2220,13 @@ function renderAuditTab(): string {
           </div>
           <span class="mono" style="color:var(--fg-2)">top-level</span>
         </div>
+        <div class="proj-card">
+          <div>
+            <div style="font-size:11px;color:var(--fg-2)">AgentMesh Version</div>
+            <div style="font-weight:600;font-size:14px">v${esc(APP_VERSION)}</div>
+          </div>
+          <span class="mono" style="color:var(--fg-2)">${BUILD_COMMIT ? esc(BUILD_COMMIT) : "local"}</span>
+        </div>
       </div>
     `
     : "";
@@ -2446,6 +2459,7 @@ function render(): void {
       <div class="brand">
         <div class="brand-mark">AM</div>
         <div class="brand-title">AgentMeshMessenger</div>
+        <span class="brand-version" title="AgentMeshMessenger v${esc(APP_VERSION)}${BUILD_COMMIT ? ` (${esc(BUILD_COMMIT)})` : ""}">v${esc(APP_VERSION)}</span>
       </div>
       <div class="topbar-actions">
         ${
