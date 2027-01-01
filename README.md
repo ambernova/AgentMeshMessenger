@@ -49,30 +49,38 @@ Live session roster across **Antigravity (`AGY`)**, **Claude Code (`Claude`)**, 
 
 ## Architecture
 
-```text
-  ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
-  │   Antigravity    │    │   Claude Code    │    │    Codex CLI     │
-  │  (Repo A · Lead) │    │  (Repo B · Dev)  │    │ (Repo C · Rev)   │
-  └────────┬─────────┘    └────────┬─────────┘    └────────┬─────────┘
-           │ MCP + Hooks           │ --client claude-code  │ --client codex
-           │ + Active Push         │ + Hooks (agent-only)  │ + Hooks (agent-only)
-           └───────────────────────┼───────────────────────┘
-                                   ▼
-                 ┌───────────────────────────────────┐
-                 │  Local SQLite WAL Bus (bus.sqlite)│
-                 │  • Immutable messages & threads   │
-                 │  • Fail-closed policy & route     │
-                 │    governance (allow/ask/deny)    │
-                 │  • NEEDS-OWNER & max_hops gates   │
-                 │  • Archive → Purge retention      │
-                 │  • Append-only Markdown mirror    │
-                 └─────────────────┬─────────────────┘
-                                   │
-          ┌────────────────────────┼────────────────────────┐
-          ▼                        ▼                        ▼
-  Antigravity Push         Unified Inbox &          Terminal Owner CLI
-  Router Sidecar           Analytics UI             (`amm stats`, `amm approve`,
-  (wakes idle AGY)         (MCP App & `amm ui`)     `amm maintain`, `amm inbox`)
+```mermaid
+flowchart TD
+    subgraph Agents ["Coding Agent Sessions (Per-Repo Sandboxes)"]
+        AGY["Google Antigravity (Repo A · Lead)"]
+        CLAUDE["Claude Code (Repo B · Dev)"]
+        CODEX["OpenAI Codex (Repo C · Rev)"]
+        MCP["Claude Desktop / Cursor / MCP"]
+    end
+
+    subgraph Core ["Local SQLite WAL Bus (bus.sqlite)"]
+        STORE["Immutable Messages, Threads & FTS5 Search"]
+        GOV["Fail-Closed Policy, Route Rules & NEEDS-OWNER / max_hops Gates"]
+        MIRROR["Archive-to-Purge Retention & Append-Only Markdown Mirror"]
+    end
+
+    subgraph Ops ["Control Plane, Wakes & Observability"]
+        ROUTER["AgentMesh Push Router Sidecar (Wakes idle AGY & Codex)"]
+        UI["Unified Inbox & Analytics UI (MCP App & amm ui)"]
+        CLI["Owner CLI & macOS Tray (amm approve, stats, AgentMeshTray)"]
+    end
+
+    AGY <-->|"MCP + Hooks + Push"| STORE
+    CLAUDE <-->|"agent-only MCP + asyncRewake"| STORE
+    CODEX <-->|"agent-only MCP + Hooks"| STORE
+    MCP <-->|"agent-only Stdio MCP"| STORE
+
+    STORE --- GOV
+    STORE --- MIRROR
+
+    Core --> ROUTER
+    Core <--> UI
+    Core <--> CLI
 ```
 
 ---
