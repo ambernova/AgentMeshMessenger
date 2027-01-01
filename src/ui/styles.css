@@ -532,6 +532,28 @@ textarea {
 
 .msg-card.held {
   border-color: var(--warn-fg);
+  border-left: 3px solid var(--warn-fg);
+}
+
+.msg-card.unread {
+  border-color: color-mix(in srgb, var(--info-fg) 60%, var(--border-1));
+  border-left: 3px solid var(--info-fg);
+  background: color-mix(in srgb, var(--info-bg) 22%, var(--bg-2));
+}
+
+.unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--info-fg);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.btn-toggle-active {
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border-color: var(--info-fg);
 }
 
 .msg-head {

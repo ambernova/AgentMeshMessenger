@@ -260,6 +260,7 @@ const state = {
   lastAnalyticsExport: null as { file_path: string; filename: string; format: "csv" | "json" } | null,
   lastRetentionResult: null as RetentionResult | null,
   composeOpen: false,
+  threadUnreadOnly: false,
   showStaleSessions: false,
   busy: false,
   canUpdateContext: false,
@@ -767,6 +768,9 @@ async function refreshAll(silent = false): Promise<void> {
 }
 
 async function selectThread(threadId: string): Promise<void> {
+  if (state.selectedThreadId !== threadId) {
+    state.threadUnreadOnly = false;
+  }
   state.selectedThreadId = threadId;
   state.pendingScrollInboxTop = true;
   render();
@@ -1310,16 +1314,27 @@ function renderInboxTab(): string {
 
     const unreadNonHeldCount = td.messages.filter(
       (item) =>
-        item.delivery.state === "pending" || item.delivery.state === "dispatched",
+        !item.delivery.cancelled_at &&
+        (item.delivery.state === "pending" || item.delivery.state === "dispatched"),
     ).length;
+    const filterUnreadOnly = state.threadUnreadOnly && unreadNonHeldCount > 0;
+    const visibleMessages = filterUnreadOnly
+      ? td.messages.filter(
+          (item) =>
+            !item.delivery.cancelled_at &&
+            (item.delivery.state === "pending" || item.delivery.state === "dispatched"),
+        )
+      : td.messages;
 
-    const msgCards = [...td.messages]
+    const msgCards = [...visibleMessages]
       .reverse()
       .map((item) => {
         const m = item.message;
         const d = item.delivery;
         const isHeld = d.state === "held_owner";
         const isCancelled = Boolean(d.cancelled_at);
+        const isUnread =
+          !isCancelled && (d.state === "pending" || d.state === "dispatched");
         const isImplicitReplyAck = Boolean(
           d.state === "acked" &&
             d.ack_note &&
@@ -1330,10 +1345,11 @@ function renderInboxTab(): string {
             ? Math.max(0, Math.ceil((Date.parse(d.deliver_after) - Date.now()) / 1000))
             : 0;
         return `
-          <div class="msg-card ${isHeld ? "held" : ""}">
+          <div class="msg-card ${isHeld ? "held" : isUnread ? "unread" : ""}">
             <div class="msg-head">
               <div>
                 <div class="msg-route">
+                  ${isUnread ? `<span class="unread-dot" title="Unread (not yet acked)"></span>` : ""}
                   <span class="mono">${esc(m.id)}</span>
                   <span>${formatEndpointHtml(m.from_project, item.from_client_type, item.from_session_title)} &rarr; ${formatEndpointHtml(m.to_project, item.to_client_type, item.to_session_title)}</span>
                   <span class="badge status-${esc(m.status)}">${esc(m.status)}</span>
@@ -1398,7 +1414,8 @@ function renderInboxTab(): string {
           }
           ${
             unreadNonHeldCount > 0
-              ? `<button class="btn btn-sm" data-mark-thread-read="${esc(td.thread.thread_id)}" title="Silently mark all non-held unread messages in this thread as read (no agent notification)">Mark Read (${unreadNonHeldCount})</button>`
+              ? `<button class="btn btn-sm ${filterUnreadOnly ? "btn-toggle-active" : ""}" id="btn-toggle-thread-unread" title="Filter this thread to unread messages only">${filterUnreadOnly ? `Showing Unread (${unreadNonHeldCount})` : `Unread Only (${unreadNonHeldCount})`}</button>
+                 <button class="btn btn-sm" data-mark-thread-read="${esc(td.thread.thread_id)}" title="Silently mark all non-held unread messages in this thread as read (no agent notification)">Mark Read (${unreadNonHeldCount})</button>`
               : ""
           }
           ${
@@ -2914,6 +2931,11 @@ function bindEvents(): void {
       const next = el.dataset.archiveNext === "true";
       if (tid) void handleArchiveThread(tid, next);
     });
+  });
+
+  document.getElementById("btn-toggle-thread-unread")?.addEventListener("click", () => {
+    state.threadUnreadOnly = !state.threadUnreadOnly;
+    render();
   });
 
   document.querySelectorAll<HTMLElement>("[data-mark-thread-read]").forEach((el) => {
