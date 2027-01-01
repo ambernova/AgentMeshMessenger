@@ -26,7 +26,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/ambernova/AgentMeshMessenger.git"
+    "url": "git+https://github.com/ambernova/AgentMeshMessenger.git"
   },
   "homepage": "https://github.com/ambernova/AgentMeshMessenger#readme",
   "bugs": {
@@ -47,9 +47,9 @@
     "node": ">=22.5.0"
   },
   "bin": {
-    "amm": "./dist/cli.mjs",
-    "agent-mesh-messenger": "./dist/cli.mjs",
-    "agy-messenger": "./dist/cli.mjs"
+    "amm": "dist/cli.mjs",
+    "agent-mesh-messenger": "dist/cli.mjs",
+    "agy-messenger": "dist/cli.mjs"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
