@@ -101,7 +101,25 @@ Live session roster across **Antigravity (`AGY`)**, **Claude Code (`Claude`)**, 
 
 ## Quick Start (macOS, Linux & Windows)
 
-Requires **Node.js >= 22.5** (built-in `node:sqlite`, zero native addons) and **pnpm**.
+Requires **Node.js >= 22.5** (built-in `node:sqlite`, zero native addons).
+
+### Option A: Install Globally via npm (Recommended)
+
+```bash
+npm install -g agent-mesh-messenger
+
+# Run anywhere with the short `amm` CLI (aliases: `agent-mesh-messenger`, `agy-messenger`)
+amm --version
+amm init
+amm install --client all
+amm install-sidecar        # Optional: Antigravity Active Push Router sidecar
+amm approve MSG-0001       # Approve held owner-gate messages
+amm ui                     # Open local Inbox & Analytics dashboard
+```
+
+### Option B: Build from Source
+
+Requires **pnpm**.
 
 ```bash
 # 1. Clone, install dependencies, typecheck, build all 3 plugin bundles, and run tests

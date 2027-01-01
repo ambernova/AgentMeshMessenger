@@ -139,12 +139,13 @@ function copyBinFiles(destBinDir, binFiles) {
   if (existsSync(macosTraySrc)) {
     cpSync(macosTraySrc, join(destBinDir, "AgentMeshTray.swift"), { force: true });
   }
-  // Expose both `agent-mesh-messenger` and backward-compatible `agy-messenger` executables
+  // Expose lightweight CLI shims (`amm`, `agent-mesh-messenger`, `agy-messenger`) without duplicating the 1 MB bundle
   const cliSrc = join(distDir, "cli.mjs");
   if (existsSync(cliSrc)) {
-    for (const alias of ["agent-mesh-messenger", "agy-messenger"]) {
+    const shim = '#!/usr/bin/env node\nimport "./cli.mjs";\n';
+    for (const alias of ["amm", "agent-mesh-messenger", "agy-messenger"]) {
       const cliNamed = join(destBinDir, alias);
-      cpSync(cliSrc, cliNamed, { force: true });
+      writeFileSync(cliNamed, shim, "utf8");
       chmodSync(cliNamed, 0o755);
     }
   }

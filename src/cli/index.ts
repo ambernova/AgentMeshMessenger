@@ -5,6 +5,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -72,11 +73,18 @@ function getStringFlag(flags: Record<string, string | boolean>, key: string): st
   return typeof val === "string" ? val : undefined;
 }
 
+declare const __APP_VERSION__: string | undefined;
+declare const __BUILD_COMMIT__: string | undefined;
+
+const CLI_VERSION =
+  typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "0.4.0";
+const CLI_COMMIT = typeof __BUILD_COMMIT__ === "string" ? __BUILD_COMMIT__ : "";
+
 function printHelp(): void {
-  console.log(`AgentMeshMessenger (agent-mesh-messenger / agy-messenger) — Local-first cross-agent message bus
+  console.log(`AgentMeshMessenger v${CLI_VERSION} (amm / agent-mesh-messenger / agy-messenger) — Local-first cross-agent message bus
 
 Usage:
-  agent-mesh-messenger <command> [options]
+  amm <command> [options]
 
 Commands:
   init [--force]                      Initialize config, policy & SQLite WAL bus
@@ -112,10 +120,12 @@ Commands:
   install-sidecar [--target <dir>]     Install Antigravity active push router sidecar
   push-once                           Run a single push-router tick against pending push deliveries
   sync-sessions                       Sync live runState/titles from ConversationService & hide subagent children
+  version                             Print AgentMeshMessenger version and build commit
 
 Global Options:
   --data-dir <path>                   Override canonical data directory (or set AGENT_MESH_HOME / AGY_MESSENGER_HOME)
   --json                              Output machine-readable JSON
+  -v, --version                       Print version and exit
 `);
 }
 
@@ -183,12 +193,39 @@ function runInit(dataDir: string | undefined, force: boolean, asJson: boolean): 
 
 type InstallClientTarget = "antigravity" | "claude" | "codex";
 
+function syncClaudeInstalledCache(pluginSrc: string): string[] {
+  const synced: string[] = [];
+  const registryPath = join(homedir(), ".claude", "plugins", "installed_plugins.json");
+  if (!existsSync(registryPath)) return synced;
+  try {
+    const raw = JSON.parse(readFileSync(registryPath, "utf8")) as {
+      plugins?: Record<string, Array<{ installPath?: string }>>;
+    };
+    const plugins = raw.plugins ?? {};
+    for (const [key, entries] of Object.entries(plugins)) {
+      if (!key.startsWith("agent-mesh-messenger@") || !Array.isArray(entries)) {
+        continue;
+      }
+      for (const entry of entries) {
+        const p = entry?.installPath?.trim();
+        if (p && existsSync(p)) {
+          cpSync(pluginSrc, p, { recursive: true, force: true });
+          synced.push(p);
+        }
+      }
+    }
+  } catch {
+    // Best-effort cache sync; never fail install if Claude registry is absent/custom
+  }
+  return synced;
+}
+
 function installSinglePlugin(
   client: InstallClientTarget,
   scriptDir: string,
   targetFlag: string | undefined,
   useSymlink: boolean,
-): { client: InstallClientTarget; mode: string; source: string; target: string; note: string } {
+): { client: InstallClientTarget; mode: string; source: string; target: string; cache_synced?: string[]; note: string } {
   const candidatesByClient: Record<InstallClientTarget, { paths: string[]; marker: string; defaultTarget: string; note: string }> = {
     antigravity: {
       paths: [
@@ -250,11 +287,15 @@ function installSinglePlugin(
     cpSync(pluginSrc, targetDir, { recursive: true });
   }
 
+  const cacheSynced =
+    client === "claude" && !targetFlag ? syncClaudeInstalledCache(pluginSrc) : [];
+
   return {
     client,
     mode: useSymlink ? "symlinked" : "copied",
     source: pluginSrc,
     target: targetDir,
+    ...(cacheSynced.length > 0 ? { cache_synced: cacheSynced } : {}),
     note: spec.note,
   };
 }
@@ -309,6 +350,9 @@ function runInstall(flags: Record<string, string | boolean>, asJson: boolean): v
       console.log(`Installed AgentMeshMessenger ${r.client} plugin (${r.mode}):`);
       console.log(`  Source: ${r.source}`);
       console.log(`  Target: ${r.target}`);
+      if (r.cache_synced && r.cache_synced.length > 0) {
+        console.log(`  Cache:  ${r.cache_synced.join(", ")}`);
+      }
       console.log(`  Note:   ${r.note}`);
     }
   }
@@ -731,7 +775,29 @@ async function main(): Promise<void> {
   const asJson = Boolean(flags.json);
 
   try {
-    if (command === "help" || command === "--help" || command === "-h") {
+    if (
+      Boolean(flags.version) ||
+      command === "version" ||
+      command === "-v" ||
+      command === "--version"
+    ) {
+      if (asJson) {
+        console.log(
+          JSON.stringify(
+            { name: "agent-mesh-messenger", bin: "amm", version: CLI_VERSION, commit: CLI_COMMIT || null },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(
+          `agent-mesh-messenger v${CLI_VERSION}${CLI_COMMIT ? ` (${CLI_COMMIT})` : ""}`,
+        );
+      }
+      return;
+    }
+
+    if (Boolean(flags.help) || command === "help" || command === "--help" || command === "-h") {
       printHelp();
       return;
     }
@@ -1301,7 +1367,7 @@ async function main(): Promise<void> {
         }
 
         default:
-          throw new BusError("UNKNOWN_COMMAND", `Unknown command '${command}'. Run 'agy-messenger help'.`);
+          throw new BusError("UNKNOWN_COMMAND", `Unknown command '${command}'. Run 'amm help'.`);
       }
     } finally {
       bus.close();

@@ -47,6 +47,7 @@
     "node": ">=22.5.0"
   },
   "bin": {
+    "amm": "./dist/cli.mjs",
     "agent-mesh-messenger": "./dist/cli.mjs",
     "agy-messenger": "./dist/cli.mjs"
   },
@@ -59,14 +60,12 @@
     "install:sidecar": "pnpm run build && node dist/cli.mjs install-sidecar",
     "prepublishOnly": "pnpm run typecheck && pnpm test"
   },
-  "dependencies": {
+  "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0",
     "@modelcontextprotocol/sdk": "^1.12.1",
-    "zod": "^4.6.7"
-  },
-  "devDependencies": {
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "typescript": "^7.1.2"
+    "typescript": "^7.1.2",
+    "zod": "^4.6.7"
   }
 }

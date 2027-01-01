@@ -155,7 +155,7 @@ describe("Lifecycle Hooks (protojson, debounce, fail-open, latency) & Owner CLI"
     const heldStep = injectSteps[1]!;
     assert.equal(heldStep.systemMessage.systemMessage, "");
     assert.ok(heldStep.systemMessage.metadata?.user_markdown?.includes(heldMsg.message.id));
-    assert.ok(heldStep.systemMessage.metadata?.user_markdown?.includes(`agy-messenger approve ${heldMsg.message.id}`));
+    assert.ok(heldStep.systemMessage.metadata?.user_markdown?.includes(`amm approve ${heldMsg.message.id}`));
     assert.ok(!heldStep.systemMessage.metadata?.user_markdown?.includes("CONFIDENTIAL_OWNER_PAYLOAD"));
 
     // 5. Repeat PreInvocation(0) -> idempotent (returns {})

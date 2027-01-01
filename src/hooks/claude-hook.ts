@@ -360,7 +360,7 @@ async function main(): Promise<void> {
             )
             .join(", ");
           parts.push(
-            `[AgentMesh Attention] ${heldForProject.length} message(s) awaiting human owner approval: ${summary}. Inform the user they can review/approve in AgentMesh Inbox or run \`agent-mesh-messenger ui\`.`,
+            `[AgentMesh Attention] ${heldForProject.length} message(s) awaiting human owner approval: ${summary}. Inform the user they can review/approve in AgentMesh Inbox or run \`amm ui\` / \`amm approve <MSG-ID>\`.`,
           );
         }
       }

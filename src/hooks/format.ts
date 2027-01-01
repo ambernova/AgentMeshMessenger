@@ -197,7 +197,7 @@ function formatHeldBanner(
   ];
   for (const h of held) {
     lines.push(
-      `- \`${h.id}\` from **${h.from_project}** — *${h.topic}* (\`${h.status}\`, reason: \`${h.hold_reason ?? "NEEDS-OWNER"}\`) — run \`agy-messenger approve ${h.id}\``,
+      `- \`${h.id}\` from **${h.from_project}** — *${h.topic}* (\`${h.status}\`, reason: \`${h.hold_reason ?? "NEEDS-OWNER"}\`) — run \`amm approve ${h.id}\``,
     );
   }
   return lines.join("\n");
