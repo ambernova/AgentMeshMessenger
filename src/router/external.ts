@@ -248,11 +248,21 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
             ["--bg", "--resume", req.nativeSessionId, req.prompt],
             { cwd: req.cwd, timeoutMs: 25_000 },
           );
+          const combined = `${res.stdout}\n${res.stderr}`.trim();
+          if (/already running|started a copy|new copy/i.test(combined)) {
+            throw new Error(
+              `SESSION_ALREADY_RUNNING_FORK_AVOIDED: Claude session ${req.nativeSessionId} is already open in Desktop/CLI`,
+            );
+          }
           return {
             method: "claude-bg-resume",
             output: res.stdout.trim().slice(0, 300),
           };
         } catch (bgErr) {
+          const bgMsg = bgErr instanceof Error ? bgErr.message : String(bgErr);
+          if (bgMsg.includes("SESSION_ALREADY_RUNNING_FORK_AVOIDED")) {
+            throw bgErr;
+          }
           // Fallback to detached print-mode resume with safe permission mode
           await spawnDetached(
             "claude",

@@ -109,24 +109,33 @@ async function main(): Promise<void> {
   // Ensure DB and schema migrations are initialized once at startup.
   const initBus = new MessageBus(args.dataDir);
   let boundConversationId: string | undefined;
+  let boundToExistingNative = false;
   try {
     if (isExternalClient || args.agentOnly) {
       const clientType = normalizedClient ?? "mcp";
       const resolvedCwd = resolve(args.cwd ?? process.cwd());
-      const sessionId =
-        args.sessionId?.trim() ||
-        `${clientType}-${randomBytes(4).toString("hex")}`;
-      const session = initBus.registerOrTouchSession({
-        conversation_id: sessionId,
-        workspace_paths: [resolvedCwd],
-        cwd: resolvedCwd,
-        client_type: clientType,
-        role: args.role ?? null,
-        title:
-          args.title ??
-          `${formatClientDisplayName(clientType)} (${resolvedCwd.split(/[\\/]/).filter(Boolean).pop() ?? "workspace"})`,
-      });
-      boundConversationId = session.conversation_id;
+      const existingNative = !args.sessionId?.trim()
+        ? initBus.findActiveNativeSessionForWorkspace(clientType, resolvedCwd)
+        : null;
+      if (existingNative) {
+        boundConversationId = existingNative.conversation_id;
+        boundToExistingNative = true;
+      } else {
+        const sessionId =
+          args.sessionId?.trim() ||
+          `${clientType}-${randomBytes(4).toString("hex")}`;
+        const session = initBus.registerOrTouchSession({
+          conversation_id: sessionId,
+          workspace_paths: [resolvedCwd],
+          cwd: resolvedCwd,
+          client_type: clientType,
+          role: args.role ?? null,
+          title:
+            args.title ??
+            `${formatClientDisplayName(clientType)} (${resolvedCwd.split(/[\\/]/).filter(Boolean).pop() ?? "workspace"})`,
+        });
+        boundConversationId = session.conversation_id;
+      }
     }
   } finally {
     initBus.close();
@@ -140,7 +149,9 @@ async function main(): Promise<void> {
   const transport = new StdioServerTransport();
 
   // Archive ephemeral synthetic external sessions cleanly when the MCP client closes stdio
-  const isSyntheticEphemeral = Boolean(boundConversationId && !args.sessionId?.trim());
+  const isSyntheticEphemeral = Boolean(
+    boundConversationId && !args.sessionId?.trim() && !boundToExistingNative,
+  );
   let cleanedUp = false;
   const archiveSyntheticOnExit = () => {
     if (cleanedUp || !isSyntheticEphemeral || !boundConversationId) return;

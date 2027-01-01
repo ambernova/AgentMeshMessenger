@@ -843,6 +843,34 @@ export class MessageBus {
     return row ? mapSessionRow(row) : null;
   }
 
+  /**
+   * Finds the most recently active non-archived, non-subagent native UUID session
+   * (non-synthetic) for an external client in the exact same workspace cwd.
+   * Allows stdio MCP servers (which don't receive Claude/Codex session_id) to bind
+   * directly to the hook-registered native session instead of creating a mismatched synthetic ID.
+   */
+  findActiveNativeSessionForWorkspace(
+    clientType: string,
+    cwd: string,
+  ): SessionRecord | null {
+    const normalizedCwd = normalizePath(cwd);
+    if (!normalizedCwd || clientType === "antigravity") return null;
+    const syntheticRe = /^(claude-code|codex|cursor|mcp)-[0-9a-f]{8}$/i;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE is_archived = 0
+           AND is_subagent = 0
+           AND client_type = ?
+           AND cwd = ?
+         ORDER BY last_seen_at DESC
+         LIMIT 10`,
+      )
+      .all(clientType, normalizedCwd) as unknown as SessionRow[];
+    const nativeRow = rows.find((r) => !syntheticRe.test(r.conversation_id));
+    return nativeRow ? mapSessionRow(nativeRow) : null;
+  }
+
   updateSessionRegistration(input: UpdateSessionInput): SessionRecord {
     const now = new Date().toISOString();
     return withImmediateTransaction(this.db, () => {
@@ -1177,18 +1205,20 @@ export class MessageBus {
   getInbox(query: InboxQuery): InboxResult {
     let project = query.project?.trim() ?? "";
     let sessionRole: string | null = null;
+    let callerSession: SessionRecord | null = null;
     if (!project && query.conversation_id) {
-      const session = this.getSession(query.conversation_id);
-      if (!session) {
+      callerSession = this.getSession(query.conversation_id);
+      if (!callerSession) {
         throw new BusError(
           "UNKNOWN_SESSION",
           `Session '${query.conversation_id}' is not registered.`,
         );
       }
-      project = session.project_alias;
-      sessionRole = session.role;
+      project = callerSession.project_alias;
+      sessionRole = callerSession.role;
     } else if (query.conversation_id) {
-      sessionRole = this.getSession(query.conversation_id)?.role ?? null;
+      callerSession = this.getSession(query.conversation_id);
+      sessionRole = callerSession?.role ?? null;
     }
 
     if (!project && !query.include_held_bodies) {
@@ -1229,10 +1259,38 @@ export class MessageBus {
       params.push(new Date().toISOString());
     }
     if (query.conversation_id && !query.include_held_bodies) {
+      // For external clients (Claude Code / Codex), stdio MCP connections may have a
+      // synthetic ID while hooks register the native UUID in the exact same (client_type, cwd).
+      // Include sibling sessions in the same workspace so messages addressed to the native UUID
+      // are never hidden from bus_inbox().
+      const targetIds = new Set<string>([query.conversation_id]);
+      if (
+        callerSession &&
+        callerSession.client_type &&
+        callerSession.client_type !== "antigravity" &&
+        callerSession.cwd
+      ) {
+        const siblings = this.db
+          .prepare(
+            `SELECT conversation_id FROM sessions
+             WHERE is_archived = 0
+               AND is_subagent = 0
+               AND client_type = ?
+               AND cwd = ?`,
+          )
+          .all(callerSession.client_type, callerSession.cwd) as Array<{
+          conversation_id: string;
+        }>;
+        for (const sib of siblings) {
+          targetIds.add(sib.conversation_id);
+        }
+      }
+      const idList = Array.from(targetIds);
+      const placeholders = idList.map(() => "?").join(", ");
       conditions.push(
-        "(d.target_conversation_id IS NULL OR d.target_conversation_id = ?)",
+        `(d.target_conversation_id IS NULL OR d.target_conversation_id IN (${placeholders}))`,
       );
-      params.push(query.conversation_id);
+      params.push(...idList);
       if (sessionRole) {
         conditions.push("(d.to_role IS NULL OR d.to_role = ?)");
         params.push(sessionRole);
@@ -2274,6 +2332,7 @@ export class MessageBus {
     messageId: string,
     targetConversationId: string,
     expectedIdempotencyKey: string,
+    suppressHookInjection = true,
   ): boolean {
     const now = new Date().toISOString();
     return withImmediateTransaction(this.db, () => {
@@ -2302,13 +2361,16 @@ export class MessageBus {
         )
         .run(targetConversationId, now, now, messageId);
 
-      // Record injection receipt so the woken session's PreInvocation does not re-inject
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
-           VALUES (?, ?, 'message', ?)`,
-        )
-        .run(messageId, targetConversationId, now);
+      // Record injection receipt for Antigravity native pushes so PreInvocation does not double-inject.
+      // External wakes pass suppressHookInjection=false so UserPromptSubmit still delivers if un-acked.
+      if (suppressHookInjection) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
+             VALUES (?, ?, 'message', ?)`,
+          )
+          .run(messageId, targetConversationId, now);
+      }
 
       return true;
     });

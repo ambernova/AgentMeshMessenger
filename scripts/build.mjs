@@ -194,12 +194,19 @@ writeFileSync(
       description:
         "Local marketplace for AgentMeshMessenger — cross-agent local message bus for Antigravity, Claude Code, and Codex.",
       owner: {
-        name: "AgentMeshMessenger Contributors",
+        name: "AmberNova",
+        url: "https://ambernova.ai",
       },
       plugins: [
         {
           name: "agent-mesh-messenger",
           source: "./plugins/agent-mesh-messenger",
+          author: {
+            name: "AmberNova",
+            url: "https://ambernova.ai",
+          },
+          homepage: "https://ambernova.ai/products/agent-mesh-messenger/",
+          repository: "https://github.com/ambernova/AgentMeshMessenger",
           description:
             "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
           version: "0.4.0",

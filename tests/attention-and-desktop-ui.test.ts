@@ -463,4 +463,106 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it("never hides targeted messages from synthetic MCP callers in same workspace and keeps external wakes hook-injectable", async () => {
+    const home = makeTempHome();
+    try {
+      const wtDir = join(home, "Protostar", ".claude", "worktrees", "notif-test");
+      const senderDir = join(home, "agy-messenger");
+      mkdirSync(wtDir, { recursive: true });
+      mkdirSync(senderDir, { recursive: true });
+
+      const bus = new MessageBus(home);
+      const sender = bus.registerOrTouchSession({
+        conversation_id: "agy-sender-99",
+        workspace_paths: [senderDir],
+        cwd: senderDir,
+        client_type: "antigravity",
+      });
+      const nativeClaude = bus.registerOrTouchSession({
+        conversation_id: "claude-34c36794-ff90-4d28-9765-326cc4c87a7a",
+        workspace_paths: [wtDir],
+        cwd: wtDir,
+        client_type: "claude-code",
+        live_run_state: "RUN_STATE_IDLE",
+      });
+      // Simulate an MCP stdio server that started before the hook and got a synthetic ID
+      const synthClaude = bus.registerOrTouchSession({
+        conversation_id: "claude-code-a95d4005",
+        workspace_paths: [wtDir],
+        cwd: wtDir,
+        client_type: "claude-code",
+      });
+
+      const sent = bus.sendMessage({
+        conversation_id: sender.conversation_id,
+        to_project: "protostar",
+        to_conversation_id: nativeClaude.conversation_id,
+        topic: "targeted-test",
+        body: "Hello targeted Claude session!",
+        delivery_mode: "push",
+      });
+
+      // 1. Even a synthetic MCP session in the same (client_type, cwd) sees the targeted message
+      const synthInbox = bus.getInbox({
+        conversation_id: synthClaude.conversation_id,
+        unread_only: true,
+      });
+      assert.equal(synthInbox.messages.length, 1);
+      assert.equal(synthInbox.messages[0]!.message.id, sent.message.id);
+
+      // 2. Marking an external wake dispatched with suppressHookInjection=false still allows hook injection
+      const marked = bus.markDeliveryDispatched(
+        sent.message.id,
+        nativeClaude.conversation_id,
+        sent.delivery.idempotency_key,
+        false,
+      );
+      assert.equal(marked, true);
+      const hookCheck = bus.collectForHookInjection(
+        nativeClaude.conversation_id,
+        [wtDir],
+        wtDir,
+        null,
+        "claude-code",
+      );
+      assert.equal(hookCheck.deliverable_messages.length, 1);
+      assert.equal(hookCheck.deliverable_messages[0]!.message.id, sent.message.id);
+
+      // 3. A newly started Claude Code MCP server in wtDir binds directly to the existing native UUID
+      assert.equal(
+        bus.findActiveNativeSessionForWorkspace("claude-code", wtDir)?.conversation_id,
+        nativeClaude.conversation_id,
+      );
+      bus.close();
+
+      const mcpBin = resolve(process.cwd(), "dist/mcp-server.mjs");
+      const transport = new StdioClientTransport({
+        command: "node",
+        args: [mcpBin, "--client", "claude-code", "--cwd", wtDir, "--data-dir", home],
+      });
+      const client = new Client({ name: "claude-mcp-test", version: "1.0.0" });
+      await client.connect(transport);
+      try {
+        const res = await client.callTool({ name: "bus_inbox", arguments: {} });
+        const payload = JSON.parse(
+          (res.content as Array<{ text: string }>)[0]!.text,
+        ) as { messages: Array<{ message: { id: string } }> };
+        assert.equal(payload.messages.length, 1);
+        assert.equal(payload.messages[0]!.message.id, sent.message.id);
+      } finally {
+        await client.close();
+      }
+
+      // Closing stdio must NOT archive the user's real native session!
+      const verifyBus = new MessageBus(home);
+      assert.equal(
+        verifyBus.getSession(nativeClaude.conversation_id)?.is_archived,
+        false,
+      );
+      verifyBus.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
