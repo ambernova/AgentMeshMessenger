@@ -421,12 +421,6 @@ export class PushRouterEngine {
         // External MCP clients (Claude Code, Codex, Cursor, etc.):
         // Respect per-project / global external_push_mode: passive | notify | wake
         if (externalCandidates.length > 0) {
-          const extMode = resolveExternalPushMode(del.to_project, config);
-          if (extMode === "passive") {
-            outcome.deferred_external.push(msg.id);
-            continue;
-          }
-
           // Prefer sessions with a live asyncRewake waiter, then sessions with a real native UUID
           const sortedExternal = [...externalCandidates].sort((a, b) => {
             const aWaiter = bus.hasLiveWakeWaiter(a.conversation_id) ? 1 : 0;
@@ -438,6 +432,14 @@ export class PushRouterEngine {
             return b.last_seen_at.localeCompare(a.last_seen_at);
           });
           const target = sortedExternal[0]!;
+          const extMode = resolveExternalPushMode(
+            target.project_alias || del.to_project,
+            config,
+          );
+          if (extMode === "passive") {
+            outcome.deferred_external.push(msg.id);
+            continue;
+          }
           const nativeId = extractNativeSessionId(target);
           const hasLiveWaiter = bus.hasLiveWakeWaiter(target.conversation_id);
 

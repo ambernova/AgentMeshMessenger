@@ -1353,7 +1353,31 @@ export class MessageBus {
     const conditions: string[] = [];
     const params: Array<string | number> = [];
 
-    if (project) {
+    if (query.conversation_id && !query.include_held_bodies) {
+      if (query.project?.trim()) {
+        // Explicit project filter requested by caller: keep project filter plus target filter
+        conditions.push("d.to_project = ?");
+        params.push(project);
+        conditions.push(
+          "(d.target_conversation_id IS NULL OR d.target_conversation_id = ?)",
+        );
+        params.push(query.conversation_id);
+      } else {
+        // Session inbox: deliver messages explicitly addressed to this session even if
+        // its project_alias changed (e.g. worktree alias reconciliation), plus untargeted
+        // messages for its current project_alias.
+        conditions.push(
+          "(d.target_conversation_id = ? OR (d.target_conversation_id IS NULL AND d.to_project = ?))",
+        );
+        params.push(query.conversation_id, project);
+      }
+      if (sessionRole) {
+        conditions.push("(d.to_role IS NULL OR d.to_role = ?)");
+        params.push(sessionRole);
+      } else {
+        conditions.push("d.to_role IS NULL");
+      }
+    } else if (project) {
       conditions.push("d.to_project = ?");
       params.push(project);
     }
@@ -1379,18 +1403,6 @@ export class MessageBus {
     if (!query.include_held_bodies) {
       conditions.push("(d.deliver_after IS NULL OR d.deliver_after <= ?)");
       params.push(new Date().toISOString());
-    }
-    if (query.conversation_id && !query.include_held_bodies) {
-      conditions.push(
-        "(d.target_conversation_id IS NULL OR d.target_conversation_id = ?)",
-      );
-      params.push(query.conversation_id);
-      if (sessionRole) {
-        conditions.push("(d.to_role IS NULL OR d.to_role = ?)");
-        params.push(sessionRole);
-      } else {
-        conditions.push("d.to_role IS NULL");
-      }
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -1811,32 +1823,46 @@ export class MessageBus {
           not_found_ids.push(msgId);
           continue;
         }
-        const wrongProject = joined.d_to_project !== session.project_alias;
-        let wrongTarget =
+        // Exact explicit target matches caller -> always authorized even after an alias rename
+        const isExactTarget =
           Boolean(joined.d_target_conversation_id) &&
-          joined.d_target_conversation_id !== input.conversation_id;
-        // Condition #2: when CLAUDE_CODE_SESSION_ID is absent, a synthetic MCP fallback
-        // session can safely acknowledge messages delivered to its hook session by
-        // presenting the per-delivery ack_token printed in its hook/wake output — no cwd matching.
-        if (!wrongProject && wrongTarget && input.ack_token?.trim() && joined.d_target_conversation_id) {
-          const receiptRow = this.db
-            .prepare(
-              `SELECT ack_token FROM injection_receipts
-               WHERE message_id = ?
-                 AND conversation_id = ?
-                 AND kind = 'message'
-                 AND ack_token IS NOT NULL`,
-            )
-            .get(msgId, joined.d_target_conversation_id) as { ack_token: string } | undefined;
-          if (receiptRow?.ack_token) {
-            const expected = Buffer.from(receiptRow.ack_token, "utf8");
-            const provided = Buffer.from(input.ack_token.trim(), "utf8");
-            if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
-              wrongTarget = false;
+          joined.d_target_conversation_id === input.conversation_id;
+        let authorized = isExactTarget;
+        if (!authorized && !joined.d_target_conversation_id) {
+          // Untargeted delivery -> authorized when caller belongs to the target project
+          authorized = joined.d_to_project === session.project_alias;
+        }
+        if (
+          !authorized &&
+          joined.d_target_conversation_id &&
+          input.ack_token?.trim()
+        ) {
+          // Condition #2: synthetic MCP fallback connection in the same project (matching either
+          // d_to_project or the target session's current renamed alias) can ack via per-delivery ack_token.
+          const targetSession = this.getSession(joined.d_target_conversation_id);
+          const sameProject =
+            joined.d_to_project === session.project_alias ||
+            targetSession?.project_alias === session.project_alias;
+          if (sameProject) {
+            const receiptRow = this.db
+              .prepare(
+                `SELECT ack_token FROM injection_receipts
+                 WHERE message_id = ?
+                   AND conversation_id = ?
+                   AND kind = 'message'
+                   AND ack_token IS NOT NULL`,
+              )
+              .get(msgId, joined.d_target_conversation_id) as { ack_token: string } | undefined;
+            if (receiptRow?.ack_token) {
+              const expected = Buffer.from(receiptRow.ack_token, "utf8");
+              const provided = Buffer.from(input.ack_token.trim(), "utf8");
+              if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
+                authorized = true;
+              }
             }
           }
         }
-        if (wrongProject || wrongTarget) {
+        if (!authorized) {
           unauthorized_ids.push(msgId);
           continue;
         }
@@ -2016,9 +2042,9 @@ export class MessageBus {
         ? "(d.to_role IS NULL OR d.to_role = ?)"
         : "d.to_role IS NULL";
       const deliverableParams: string[] = [
+        conversationId,
         session.project_alias,
         now,
-        conversationId,
         conversationId,
         conversationId,
       ];
@@ -2029,10 +2055,9 @@ export class MessageBus {
       const deliverableRows = this.db
         .prepare(
           `${JOINED_SELECT}
-           WHERE d.to_project = ?
+           WHERE (d.target_conversation_id = ? OR (d.target_conversation_id IS NULL AND d.to_project = ?))
              AND d.state IN ('pending', 'dispatched')
              AND (d.deliver_after IS NULL OR d.deliver_after <= ?)
-             AND (d.target_conversation_id IS NULL OR d.target_conversation_id = ?)
              AND m.from_conversation_id != ?
              AND NOT EXISTS (
                SELECT 1 FROM injection_receipts ir
@@ -2247,9 +2272,9 @@ export class MessageBus {
         ? "(d.to_role IS NULL OR d.to_role = ?)"
         : "d.to_role IS NULL";
       const params: string[] = [
+        conversationId,
         session.project_alias,
         now,
-        conversationId,
         conversationId,
         conversationId,
       ];
@@ -2259,16 +2284,16 @@ export class MessageBus {
 
       // Never wake on held_owner, explicitly passive (requested_mode = 'passive'), or
       // threads that have reached max_hops without owner approval.
+      // Explicit target_conversation_id matches survive project_alias renames.
       const rows = this.db
         .prepare(
           `${JOINED_SELECT}
            JOIN threads t ON t.thread_id = m.thread_id
-           WHERE d.to_project = ?
+           WHERE (d.target_conversation_id = ? OR (d.target_conversation_id IS NULL AND d.to_project = ?))
              AND d.state IN ('pending', 'dispatched')
              AND d.requested_mode != 'passive'
              AND (m.hop_count < t.max_hops OR d.approved_at IS NOT NULL)
              AND (d.deliver_after IS NULL OR d.deliver_after <= ?)
-             AND (d.target_conversation_id IS NULL OR d.target_conversation_id = ?)
              AND m.from_conversation_id != ?
              AND NOT EXISTS (
                SELECT 1 FROM injection_receipts ir
@@ -2500,7 +2525,10 @@ export class MessageBus {
            AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
            AND EXISTS (
              SELECT 1 FROM sessions s
-             WHERE s.project_alias = d.to_project
+             WHERE (
+                 s.conversation_id = d.target_conversation_id
+                 OR (d.target_conversation_id IS NULL AND s.project_alias = d.to_project)
+               )
                AND s.accept_incoming = 1
                AND s.is_subagent = 0
                AND s.is_archived = 0
@@ -2512,9 +2540,14 @@ export class MessageBus {
       .all(nowIso, nowIso) as unknown as JoinedMessageRow[];
     return rows
       .map(mapJoinedRow)
-      .filter(
-        (item) => resolveExternalPushMode(item.delivery.to_project, cfg) !== "passive",
-      );
+      .filter((item) => {
+        const targetSess = item.delivery.target_conversation_id
+          ? this.getSession(item.delivery.target_conversation_id)
+          : null;
+        const effectiveProject =
+          targetSess?.project_alias || item.delivery.to_project;
+        return resolveExternalPushMode(effectiveProject, cfg) !== "passive";
+      });
   }
 
   /**
@@ -2670,16 +2703,24 @@ export class MessageBus {
    * 5. Remaining accept_incoming=true sessions in to_project (excluding sender)
    */
   getPushCandidateSessions(item: MessageWithDelivery): SessionRecord[] {
+    if (item.delivery.target_conversation_id) {
+      // Look up explicit target_conversation_id directly so delivery survives project_alias renames.
+      const explicit = this.getSession(item.delivery.target_conversation_id);
+      if (
+        explicit &&
+        !explicit.is_archived &&
+        !explicit.is_subagent &&
+        explicit.accept_incoming &&
+        explicit.conversation_id !== item.message.from_conversation_id
+      ) {
+        return [explicit];
+      }
+      return [];
+    }
+
     const sessions = this.listSessions(item.delivery.to_project).filter(
       (s) => s.accept_incoming && s.conversation_id !== item.message.from_conversation_id,
     );
-
-    if (item.delivery.target_conversation_id) {
-      const explicit = sessions.find(
-        (s) => s.conversation_id === item.delivery.target_conversation_id,
-      );
-      return explicit ? [explicit] : [];
-    }
 
     if (item.delivery.to_role) {
       return sessions.filter((s) => s.role === item.delivery.to_role);

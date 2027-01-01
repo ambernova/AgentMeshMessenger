@@ -939,4 +939,124 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it("delivers, wakes, lists in inbox, and acks explicit target_conversation_id messages across project_alias renames", () => {
+    const home = makeTempHome();
+    try {
+      const senderDir = join(home, "agy-messenger");
+      const oldAliasDir = join(home, "kg360-ui-ux-recovery-ccf3ea");
+      const renamedDir = join(home, "Protostar", ".claude", "worktrees", "kg360-ui-ux-recovery-ccf3ea");
+      mkdirSync(senderDir, { recursive: true });
+      mkdirSync(oldAliasDir, { recursive: true });
+      mkdirSync(renamedDir, { recursive: true });
+
+      const bus = new MessageBus(home);
+      bus.setExternalPushMode("*", "notify");
+      bus.setExternalPushMode("protostar", "wake");
+
+      const sender = bus.registerOrTouchSession({
+        conversation_id: "agy-sender-alias",
+        workspace_paths: [senderDir],
+        cwd: senderDir,
+        client_type: "antigravity",
+      });
+      const targetId = "claude-5b6ff1e2-51b1-455b-9aad-017f27d3e417";
+      // Initially registered under old worktree basename alias
+      const initialSess = bus.registerOrTouchSession({
+        conversation_id: targetId,
+        workspace_paths: [oldAliasDir],
+        cwd: oldAliasDir,
+        client_type: "claude-code",
+        live_run_state: "RUN_STATE_IDLE",
+      });
+      assert.equal(initialSess.project_alias, "kg360-ui-ux-recovery-ccf3ea");
+
+      // Send explicit-target message under old alias + untargeted message under old alias
+      const explicitMsg = bus.sendMessage({
+        conversation_id: sender.conversation_id,
+        to_project: "kg360-ui-ux-recovery-ccf3ea",
+        to_conversation_id: targetId,
+        topic: "explicit-survives-alias-rename",
+        body: "Must still reach claude-5b6ff1e2 after alias changes to protostar.",
+        delivery_mode: "push",
+      });
+      const untargetedOld = bus.sendMessage({
+        conversation_id: sender.conversation_id,
+        to_project: "kg360-ui-ux-recovery-ccf3ea",
+        topic: "untargeted-old-alias",
+        body: "Untargeted old-project message should stay scoped to old alias.",
+        delivery_mode: "push",
+      });
+
+      // Now session's alias reconciles to 'protostar'
+      const renamedSess = bus.registerOrTouchSession({
+        conversation_id: targetId,
+        workspace_paths: [renamedDir],
+        cwd: renamedDir,
+        client_type: "claude-code",
+        live_run_state: "RUN_STATE_IDLE",
+      });
+      assert.equal(renamedSess.project_alias, "protostar");
+
+      // 1. getInbox(conversation_id) includes explicitMsg (and excludes untargetedOld)
+      const inbox = bus.getInbox({ conversation_id: targetId, unread_only: true });
+      assert.deepEqual(
+        inbox.messages.map((m) => m.message.id),
+        [explicitMsg.message.id],
+      );
+
+      // 2. Push candidate lookup and listExternalPendingDeliveries find the live renamed session
+      const pendingExt = bus.listExternalPendingDeliveries();
+      const foundExt = pendingExt.find((m) => m.message.id === explicitMsg.message.id);
+      assert.ok(foundExt, "listExternalPendingDeliveries must include explicit target after alias rename");
+      const candidates = bus.getPushCandidateSessions(foundExt);
+      assert.deepEqual(
+        candidates.map((s) => s.conversation_id),
+        [targetId],
+      );
+
+      // 3. Wake waiter claims explicitMsg under the session's current 'protostar' wake mode
+      const claimed = bus.claimDeliverableForWakeWaiter(targetId);
+      assert.ok(claimed);
+      assert.deepEqual(
+        claimed.messages.map((m) => m.message.id),
+        [explicitMsg.message.id],
+      );
+      assert.equal(bus.getDeliveryStatus(explicitMsg.message.id).delivery_state, "dispatched");
+      assert.equal(bus.getDeliveryStatus(untargetedOld.message.id).delivery_state, "pending");
+
+      // 4. Target session can ack explicitMsg directly even though d.to_project was old alias
+      const ackRes = bus.ackMessages({
+        conversation_id: targetId,
+        message_ids: [explicitMsg.message.id],
+      });
+      assert.deepEqual(ackRes.acked_ids, [explicitMsg.message.id]);
+      assert.deepEqual(ackRes.unauthorized_ids, []);
+
+      // 5. Same for collectForHookInjection on a second explicit message after rename
+      const explicitMsg2 = bus.sendMessage({
+        conversation_id: sender.conversation_id,
+        to_project: "kg360-ui-ux-recovery-ccf3ea",
+        to_conversation_id: targetId,
+        topic: "explicit-hook-after-rename",
+        body: "Hook injection must also survive alias rename.",
+        delivery_mode: "push",
+      });
+      const hookInjected = bus.collectForHookInjection(
+        targetId,
+        [renamedDir],
+        renamedDir,
+        null,
+        "claude-code",
+        { exclusiveClaim: true, reactivateArchived: true },
+      );
+      assert.deepEqual(
+        hookInjected.deliverable_messages.map((m) => m.message.id),
+        [explicitMsg2.message.id],
+      );
+      bus.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
