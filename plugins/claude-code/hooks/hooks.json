@@ -1,5 +1,5 @@
 {
-  "description": "Auto-register Claude Code sessions and inject unread inter-project messages on session start and prompt submit.",
+  "description": "Auto-register Claude Code sessions, inject unread inter-project messages on prompt submit, and wake idle sessions in-place via asyncRewake.",
   "hooks": {
     "SessionStart": [
       {
@@ -7,6 +7,12 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook-claude.mjs\""
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook-claude.mjs\" --mode wake-waiter --event SessionStart",
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }
@@ -27,6 +33,12 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook-claude.mjs\" --event Stop"
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook-claude.mjs\" --mode wake-waiter --event Stop",
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }

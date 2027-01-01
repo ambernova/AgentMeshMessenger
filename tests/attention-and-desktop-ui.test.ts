@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -464,13 +464,18 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
     }
   });
 
-  it("never hides targeted messages from synthetic MCP callers in same workspace and keeps external wakes hook-injectable", async () => {
+  it("binds Claude MCP via CLAUDE_CODE_SESSION_ID across worktrees, isolates sessions without it, and enforces Findings 1-6", async () => {
     const home = makeTempHome();
     try {
-      const wtDir = join(home, "Protostar", ".claude", "worktrees", "notif-test");
+      const mainRepoDir = join(home, "Protostar");
+      const wtDir = join(mainRepoDir, ".claude", "worktrees", "notif-test");
       const senderDir = join(home, "agy-messenger");
       mkdirSync(wtDir, { recursive: true });
       mkdirSync(senderDir, { recursive: true });
+
+      const claudeUuid = "34c36794-ff90-4d28-9765-326cc4c87a7a";
+      const claudeConvId = `claude-${claudeUuid}`;
+      const otherClaudeId = "claude-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
       const bus = new MessageBus(home);
       const sender = bus.registerOrTouchSession({
@@ -479,88 +484,394 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
         cwd: senderDir,
         client_type: "antigravity",
       });
-      const nativeClaude = bus.registerOrTouchSession({
-        conversation_id: "claude-34c36794-ff90-4d28-9765-326cc4c87a7a",
+      // Hook registers native session in worktree cwd
+      bus.registerOrTouchSession({
+        conversation_id: claudeConvId,
         workspace_paths: [wtDir],
         cwd: wtDir,
         client_type: "claude-code",
         live_run_state: "RUN_STATE_IDLE",
       });
-      // Simulate an MCP stdio server that started before the hook and got a synthetic ID
-      const synthClaude = bus.registerOrTouchSession({
-        conversation_id: "claude-code-a95d4005",
-        workspace_paths: [wtDir],
-        cwd: wtDir,
+      bus.registerOrTouchSession({
+        conversation_id: otherClaudeId,
+        workspace_paths: [mainRepoDir],
+        cwd: mainRepoDir,
         client_type: "claude-code",
+        live_run_state: "RUN_STATE_IDLE",
       });
 
-      const sent = bus.sendMessage({
+      const targeted = bus.sendMessage({
         conversation_id: sender.conversation_id,
         to_project: "protostar",
-        to_conversation_id: nativeClaude.conversation_id,
-        topic: "targeted-test",
-        body: "Hello targeted Claude session!",
+        to_conversation_id: claudeConvId,
+        topic: "targeted-worktree-test",
+        body: "Hello worktree Claude session!",
         delivery_mode: "push",
       });
 
-      // 1. Even a synthetic MCP session in the same (client_type, cwd) sees the targeted message
-      const synthInbox = bus.getInbox({
-        conversation_id: synthClaude.conversation_id,
+      // Finding 2 (strict isolation): other session in same project MUST NOT see targeted mail
+      const otherInbox = bus.getInbox({
+        conversation_id: otherClaudeId,
         unread_only: true,
       });
-      assert.equal(synthInbox.messages.length, 1);
-      assert.equal(synthInbox.messages[0]!.message.id, sent.message.id);
+      assert.equal(otherInbox.messages.length, 0);
 
-      // 2. Marking an external wake dispatched with suppressHookInjection=false still allows hook injection
-      const marked = bus.markDeliveryDispatched(
-        sent.message.id,
-        nativeClaude.conversation_id,
-        sent.delivery.idempotency_key,
-        false,
-      );
-      assert.equal(marked, true);
-      const hookCheck = bus.collectForHookInjection(
-        nativeClaude.conversation_id,
-        [wtDir],
-        wtDir,
-        null,
-        "claude-code",
-      );
-      assert.equal(hookCheck.deliverable_messages.length, 1);
-      assert.equal(hookCheck.deliverable_messages[0]!.message.id, sent.message.id);
+      // Finding 5 (recipient-scoped bus_ack): non-recipient cannot ack targeted message
+      const unauthAck = bus.ackMessages({
+        conversation_id: otherClaudeId,
+        message_ids: [targeted.message.id],
+      });
+      assert.deepEqual(unauthAck.acked_ids, []);
+      assert.deepEqual(unauthAck.unauthorized_ids, [targeted.message.id]);
+      assert.equal(bus.getDeliveryStatus(targeted.message.id).delivery_state, "pending");
 
-      // 3. A newly started Claude Code MCP server in wtDir binds directly to the existing native UUID
-      assert.equal(
-        bus.findActiveNativeSessionForWorkspace("claude-code", wtDir)?.conversation_id,
-        nativeClaude.conversation_id,
-      );
+      // Finding 1 (SessionEnd -> SessionStart resume): SessionEnd archives & disables accept_incoming;
+      // SessionStart reactivates it while preserving deliberate owner opt-out
+      bus.archiveSession(claudeConvId, true);
+      assert.equal(bus.getSession(claudeConvId)?.is_archived, true);
+      assert.equal(bus.getSession(claudeConvId)?.accept_incoming, false);
+      // Unarchive via archiveSession(..., false) restores accept_incoming
+      bus.archiveSession(claudeConvId, false);
+      assert.equal(bus.getSession(claudeConvId)?.accept_incoming, true);
+      // Re-archive like SessionEnd, then let Claude SessionStart hook reactivate it
+      bus.archiveSession(claudeConvId, true);
       bus.close();
 
+      // Finding 2 (CLAUDE_CODE_SESSION_ID): MCP spawned in mainRepoDir binds directly to
+      // worktree-registered claude-<uuid> WITHOUT clobbering its worktree cwd
+      const cleanEnv = (extra: Record<string, string> = {}): Record<string, string> => {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(process.env)) {
+          if (typeof v === "string") out[k] = v;
+        }
+        delete out.CLAUDE_CODE_SESSION_ID;
+        return { ...out, ...extra };
+      };
       const mcpBin = resolve(process.cwd(), "dist/mcp-server.mjs");
       const transport = new StdioClientTransport({
         command: "node",
-        args: [mcpBin, "--client", "claude-code", "--cwd", wtDir, "--data-dir", home],
+        args: [mcpBin, "--client", "claude-code", "--cwd", mainRepoDir, "--data-dir", home],
+        env: cleanEnv({ CLAUDE_CODE_SESSION_ID: claudeUuid }),
       });
       const client = new Client({ name: "claude-mcp-test", version: "1.0.0" });
       await client.connect(transport);
       try {
-        const res = await client.callTool({ name: "bus_inbox", arguments: {} });
-        const payload = JSON.parse(
-          (res.content as Array<{ text: string }>)[0]!.text,
+        // Both omitted conversation_id and explicit claude-<uuid> succeed
+        const res1 = await client.callTool({ name: "bus_inbox", arguments: {} });
+        const payload1 = JSON.parse(
+          (res1.content as Array<{ text: string }>)[0]!.text,
         ) as { messages: Array<{ message: { id: string } }> };
-        assert.equal(payload.messages.length, 1);
-        assert.equal(payload.messages[0]!.message.id, sent.message.id);
+        assert.equal(payload1.messages.length, 1);
+        assert.equal(payload1.messages[0]!.message.id, targeted.message.id);
+
+        const res2 = await client.callTool({
+          name: "bus_inbox",
+          arguments: { conversation_id: claudeConvId },
+        });
+        assert.equal(res2.isError, undefined);
+
+        // Attempting to impersonate another session in same repo MUST fail with SENDER_SPOOF_BLOCKED
+        const spoof = await client.callTool({
+          name: "bus_inbox",
+          arguments: { conversation_id: otherClaudeId },
+        });
+        assert.equal(spoof.isError, true);
+        assert.ok(
+          (spoof.content as Array<{ text: string }>)[0]!.text.includes("SENDER_SPOOF_BLOCKED"),
+        );
       } finally {
         await client.close();
       }
 
-      // Closing stdio must NOT archive the user's real native session!
-      const verifyBus = new MessageBus(home);
+      // Closing stdio must NOT archive the native session AND must preserve its worktree cwd
+      const busAfter = new MessageBus(home);
+      const sessAfter = busAfter.getSession(claudeConvId);
+      assert.equal(sessAfter?.is_archived, false);
+      assert.equal(sessAfter?.accept_incoming, true);
+      assert.equal(sessAfter?.cwd, wtDir);
+
+      // Without CLAUDE_CODE_SESSION_ID, MCP must fall back to an isolated synthetic ID (never hijacking otherClaudeId)
+      const isoTransport = new StdioClientTransport({
+        command: "node",
+        args: [mcpBin, "--client", "claude-code", "--cwd", mainRepoDir, "--data-dir", home],
+        env: cleanEnv(),
+      });
+      const isoClient = new Client({ name: "claude-iso-test", version: "1.0.0" });
+      await isoClient.connect(isoTransport);
+      try {
+        const isoRes = await isoClient.callTool({ name: "bus_inbox", arguments: {} });
+        const isoPayload = JSON.parse(
+          (isoRes.content as Array<{ text: string }>)[0]!.text,
+        ) as { messages: Array<{ message: { id: string } }> };
+        assert.equal(isoPayload.messages.length, 0);
+      } finally {
+        await isoClient.close();
+      }
+
+      // Finding 4 (atomic single-recipient claim) & Finding 6 (dispatched state + rollback):
+      const untargeted = busAfter.sendMessage({
+        conversation_id: sender.conversation_id,
+        to_project: "protostar",
+        topic: "untargeted-claim-test",
+        body: "Only one Claude session should claim this!",
+        delivery_mode: "push",
+      });
+      const claim1 = busAfter.collectForHookInjection(
+        claudeConvId,
+        [wtDir],
+        wtDir,
+        null,
+        "claude-code",
+        { exclusiveClaim: true, reactivateArchived: true },
+      );
+      assert.ok(claim1.deliverable_messages.some((m) => m.message.id === untargeted.message.id));
+      const statusAfterClaim = busAfter.getDeliveryStatus(untargeted.message.id);
+      assert.equal(statusAfterClaim.delivery_state, "dispatched");
+      assert.ok(statusAfterClaim.dispatched_at);
+      assert.equal(statusAfterClaim.target_conversation_id, claudeConvId);
+
+      // Second Claude session gets ZERO copies of the claimed untargeted message
+      const claim2 = busAfter.collectForHookInjection(
+        otherClaudeId,
+        [mainRepoDir],
+        mainRepoDir,
+        null,
+        "claude-code",
+        { exclusiveClaim: true, reactivateArchived: true },
+      );
       assert.equal(
-        verifyBus.getSession(nativeClaude.conversation_id)?.is_archived,
+        claim2.deliverable_messages.some((m) => m.message.id === untargeted.message.id),
         false,
       );
+
+      // Finding 6 rollback: releasing claim restores pending, clears target_conversation_id, and allows re-delivery
+      const untargetedClaimRecord = claim1.claimed_deliveries.find(
+        (c) => c.message_id === untargeted.message.id,
+      )!;
+      busAfter.releaseHookDeliveryClaim(claudeConvId, [untargetedClaimRecord]);
+      const statusRolledBack = busAfter.getDeliveryStatus(untargeted.message.id);
+      assert.equal(statusRolledBack.delivery_state, "pending");
+      assert.equal(statusRolledBack.dispatched_at, null);
+      assert.equal(statusRolledBack.target_conversation_id, null);
+
+      // Deliberate owner opt-out is preserved across SessionStart reactivation
+      busAfter.updateSessionRegistration({
+        conversation_id: otherClaudeId,
+        accept_incoming: false,
+      });
+      busAfter.archiveSession(otherClaudeId, true);
+      const reactivated = busAfter.registerOrTouchSession({
+        conversation_id: otherClaudeId,
+        workspace_paths: [mainRepoDir],
+        cwd: mainRepoDir,
+        client_type: "claude-code",
+        reactivate_archived: true,
+      });
+      assert.equal(reactivated.is_archived, false);
+      assert.equal(reactivated.accept_incoming, false);
+
+      // Finding 3: LiveExternalDispatcher refuses claude-code CLI wake (never forks)
+      const liveDisp = new LiveExternalDispatcher(home);
+      await assert.rejects(
+        () =>
+          liveDisp.wakeSession({
+            clientType: "claude-code",
+            nativeSessionId: claudeUuid,
+            conversationId: claudeConvId,
+            cwd: wtDir,
+            prompt: "test",
+            claudeWakeMode: "bg",
+            claudePermissionMode: "acceptEdits",
+          }),
+        /CLAUDE_CLI_WAKE_RETIRED/,
+      );
+
+      busAfter.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("wakes idle Claude sessions in-place via asyncRewake waiter (exit 2 + stderr), enforces single lease, and exits 0 on SessionEnd", async () => {
+    const home = makeTempHome();
+    try {
+      const repoA = join(home, "repo-a");
+      const repoB = join(home, "repo-b");
+      mkdirSync(repoA, { recursive: true });
+      mkdirSync(repoB, { recursive: true });
+
+      const bus = new MessageBus(home);
+      bus.setExternalPushMode("*", "wake");
+      bus.registerOrTouchSession({
+        conversation_id: "agy-sender-1",
+        workspace_paths: [repoA],
+        cwd: repoA,
+        client_type: "antigravity",
+      });
+      bus.close();
+
+      const claudeHook = resolve(process.cwd(), "dist/hook-claude.mjs");
+      const uuid = "99999999-1111-4222-8333-444444444444";
+      const convId = `claude-${uuid}`;
+
+      // 1. Start waiter #1
+      const waiter1 = spawn(
+        process.execPath,
+        [
+          claudeHook,
+          "--mode",
+          "wake-waiter",
+          "--event",
+          "Stop",
+          "--poll-ms",
+          "40",
+          "--heartbeat-ms",
+          "100",
+          "--initial-delay-ms",
+          "10",
+          "--data-dir",
+          home,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      waiter1.stdin.end(
+        JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
+      );
+
+      // Wait for waiter #1 to acquire lease
+      const deadline = Date.now() + 3000;
+      let leaseActive = false;
+      while (Date.now() < deadline) {
+        const checkBus = new MessageBus(home);
+        leaseActive = checkBus.hasLiveWakeWaiter(convId);
+        checkBus.close();
+        if (leaseActive) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(leaseActive, true, "waiter #1 must acquire live wake lease");
+
+      // 2. Start waiter #2 for the same session -> waiter #1 must be superseded and exit 0 silently
+      const w1Exit = new Promise<{ code: number | null; stderr: string }>((res) => {
+        let stderr = "";
+        waiter1.stderr.on("data", (d) => (stderr += String(d)));
+        waiter1.once("exit", (code) => res({ code, stderr }));
+      });
+      const waiter2 = spawn(
+        process.execPath,
+        [
+          claudeHook,
+          "--mode",
+          "wake-waiter",
+          "--event",
+          "Stop",
+          "--poll-ms",
+          "40",
+          "--heartbeat-ms",
+          "100",
+          "--initial-delay-ms",
+          "10",
+          "--data-dir",
+          home,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let w2Stderr = "";
+      waiter2.stderr.on("data", (d) => (w2Stderr += String(d)));
+      const w2Exit = new Promise<number | null>((res) => {
+        waiter2.once("exit", (code) => res(code));
+      });
+      waiter2.stdin.end(
+        JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
+      );
+
+      const w1Result = await w1Exit;
+      assert.equal(w1Result.code, 0, "superseded waiter #1 must exit 0 silently");
+      assert.equal(w1Result.stderr, "");
+
+      // 3. Send NEEDS-OWNER (held) and explicitly passive messages -> MUST NOT wake waiter #2
+      const sendBus = new MessageBus(home);
+      sendBus.sendMessage({
+        conversation_id: "agy-sender-1",
+        to_project: "repo-b",
+        to_conversation_id: convId,
+        topic: "held-do-not-wake",
+        body: "Secret held payload",
+        status: "NEEDS-OWNER",
+      });
+      sendBus.sendMessage({
+        conversation_id: "agy-sender-1",
+        to_project: "repo-b",
+        to_conversation_id: convId,
+        topic: "passive-do-not-wake",
+        body: "Explicitly passive payload",
+        delivery_mode: "passive",
+      });
+      sendBus.close();
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(waiter2.exitCode, null, "held/passive messages must never wake waiter");
+
+      // 4. Send normal deliverable message -> waiter #2 MUST exit 2 with safety-prefixed stderr!
+      const wakeBus = new MessageBus(home);
+      const wakeMsg = wakeBus.sendMessage({
+        conversation_id: "agy-sender-1",
+        to_project: "repo-b",
+        to_conversation_id: convId,
+        topic: "live-wake-payload",
+        body: "Please run verification suite.",
+        status: "OPEN",
+      });
+      wakeBus.close();
+
+      const w2Code = await w2Exit;
+      assert.equal(w2Code, 2, "waiter #2 must exit with code 2 to wake Claude");
+      assert.ok(w2Stderr.includes("NOT from the human user"));
+      assert.ok(w2Stderr.includes(wakeMsg.message.id));
+      assert.ok(w2Stderr.includes("Please run verification suite."));
+
+      const verifyBus = new MessageBus(home);
+      assert.equal(verifyBus.getDeliveryStatus(wakeMsg.message.id).delivery_state, "dispatched");
+      assert.equal(verifyBus.hasLiveWakeWaiter(convId), false);
       verifyBus.close();
+
+      // 5. Start waiter #3 and send SessionEnd -> waiter #3 must exit 0 cleanly
+      const waiter3 = spawn(
+        process.execPath,
+        [
+          claudeHook,
+          "--mode",
+          "wake-waiter",
+          "--event",
+          "Stop",
+          "--poll-ms",
+          "40",
+          "--heartbeat-ms",
+          "100",
+          "--initial-delay-ms",
+          "10",
+          "--data-dir",
+          home,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      const w3Exit = new Promise<number | null>((res) => {
+        waiter3.once("exit", (code) => res(code));
+      });
+      waiter3.stdin.end(
+        JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
+      );
+      await new Promise((r) => setTimeout(r, 150));
+
+      const endRes = spawnSync(
+        process.execPath,
+        [claudeHook, "--event", "SessionEnd", "--data-dir", home],
+        {
+          input: JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "SessionEnd" }),
+          encoding: "utf8",
+        },
+      );
+      assert.equal(endRes.status, 0);
+      const w3Code = await w3Exit;
+      assert.equal(w3Code, 0, "SessionEnd must terminate running waiter cleanly with exit 0");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

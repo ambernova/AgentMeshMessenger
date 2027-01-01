@@ -427,8 +427,11 @@ export class PushRouterEngine {
             continue;
           }
 
-          // Prefer sessions that have a real native UUID (captured via hooks)
+          // Prefer sessions with a live asyncRewake waiter, then sessions with a real native UUID
           const sortedExternal = [...externalCandidates].sort((a, b) => {
+            const aWaiter = bus.hasLiveWakeWaiter(a.conversation_id) ? 1 : 0;
+            const bWaiter = bus.hasLiveWakeWaiter(b.conversation_id) ? 1 : 0;
+            if (aWaiter !== bWaiter) return bWaiter - aWaiter;
             const aNative = extractNativeSessionId(a) ? 1 : 0;
             const bNative = extractNativeSessionId(b) ? 1 : 0;
             if (aNative !== bNative) return bNative - aNative;
@@ -436,8 +439,21 @@ export class PushRouterEngine {
           });
           const target = sortedExternal[0]!;
           const nativeId = extractNativeSessionId(target);
+          const hasLiveWaiter = bus.hasLiveWakeWaiter(target.conversation_id);
 
-          if (extMode === "notify" || !nativeId) {
+          // When a live `asyncRewake` waiter is listening for this session in wake mode,
+          // yield delivery to the in-place hook waiter (no OS banner spam, no CLI fork).
+          if (extMode === "wake" && hasLiveWaiter) {
+            outcome.deferred_external.push(msg.id);
+            continue;
+          }
+
+          // Claude Code sessions without a live asyncRewake waiter fall back cleanly to
+          // one-time OS notification instead of spawning fork-prone `claude --bg`/`-p` copies.
+          const claudeWithoutWaiter =
+            target.client_type === "claude-code" && !hasLiveWaiter;
+
+          if (extMode === "notify" || !nativeId || claudeWithoutWaiter) {
             if (!bus.hasNotificationReceipt(msg.id, "external_notify")) {
               await this.externalDispatcher.sendOsNotification({
                 title: "AgentMeshMessenger — Message Waiting",
@@ -454,7 +470,11 @@ export class PushRouterEngine {
                 to_project: del.to_project,
                 client_type: target.client_type,
                 target_conversation_id: target.conversation_id,
-                reason: !nativeId ? "NO_NATIVE_SESSION_ID" : "NOTIFY_MODE",
+                reason: !nativeId
+                  ? "NO_NATIVE_SESSION_ID"
+                  : claudeWithoutWaiter && extMode === "wake"
+                    ? "NO_LIVE_CLAUDE_WAITER"
+                    : "NOTIFY_MODE",
               });
               outcome.notified_external.push(msg.id);
             }

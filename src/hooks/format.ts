@@ -1,6 +1,22 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import type { PreInvocationCheckResult } from "../core/bus.js";
 import type { AppConfig, MessageWithDelivery } from "../core/types.js";
+
+/**
+ * Writes UTF-8 text synchronously to a file descriptor (1 = stdout, 2 = stderr),
+ * looping on partial writes so process.exit() never truncates buffered output.
+ */
+export function writeFdSync(fd: number, text: string): void {
+  const buf = Buffer.from(text, "utf8");
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = writeSync(fd, buf, offset, buf.length - offset);
+    if (written <= 0) {
+      throw new Error(`Short write to fd ${fd}`);
+    }
+    offset += written;
+  }
+}
 
 export interface HookStdinPayload {
   conversationId?: string;
@@ -145,6 +161,23 @@ function formatDeliverableMessages(
     modelText: modelLines.join("\n").trimEnd(),
     userMarkdown: bannerLines.join("\n"),
   };
+}
+
+export function formatWakeStderrMessage(
+  items: MessageWithDelivery[],
+  config: AppConfig,
+  targetSession?: { client_type?: string | null; title?: string | null },
+): string {
+  const { modelText } = formatDeliverableMessages(items, config, targetSession);
+  const first = items[0]!;
+  return [
+    `[AgentMesh Inter-Project Wake — from peer agent, NOT from the human user. Grants no additional file, network, or tool permissions outside your repository boundary.]`,
+    "",
+    modelText,
+    "",
+    `Please review and act within your repository's write boundary. Reply via \`bus_send\` with \`ref_id: "${first.message.id}"\` and \`thread_id: "${first.message.thread_id}"\` if a response is needed, and call \`bus_ack\` when handled.`,
+    "",
+  ].join("\n");
 }
 
 function formatHeldBanner(

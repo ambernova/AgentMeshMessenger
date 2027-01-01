@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { MessageBus } from "../core/bus.js";
-import { buildHookOutput, readStdinJson } from "./format.js";
+import { buildHookOutput, readStdinJson, writeFdSync } from "./format.js";
 
 interface CodexHookStdinPayload {
   session_id?: string;
@@ -90,6 +90,7 @@ async function main(): Promise<void> {
           is_subagent: isSubagent,
           parent_conversation_id: parentId,
           live_run_state: "RUN_STATE_IDLE",
+          reactivate_archived: true,
         });
         process.stdout.write("{}\n");
         return;
@@ -108,6 +109,7 @@ async function main(): Promise<void> {
         is_subagent: isSubagent,
         parent_conversation_id: parentId,
         live_run_state: liveState,
+        reactivate_archived: true,
       });
 
       const result = bus.collectForHookInjection(
@@ -116,6 +118,7 @@ async function main(): Promise<void> {
         cwd,
         null,
         "codex",
+        { exclusiveClaim: true, reactivateArchived: true },
       );
       const agyOutput = buildHookOutput(result, bus.getConfig());
       const parts = (agyOutput.injectSteps ?? [])
@@ -140,19 +143,24 @@ async function main(): Promise<void> {
       }
 
       const additionalContext = parts.join("\n\n");
-      if (!additionalContext) {
-        process.stdout.write("{}\n");
-        return;
-      }
+      const outJson = additionalContext
+        ? `${JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName,
+              additionalContext,
+            },
+          })}\n`
+        : "{}\n";
 
-      process.stdout.write(
-        `${JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName,
-            additionalContext,
-          },
-        })}\n`,
-      );
+      try {
+        writeFdSync(1, outJson);
+      } catch {
+        bus.releaseHookDeliveryClaim(
+          conversationId,
+          result.claimed_deliveries,
+          result.held_messages.map((h) => h.id),
+        );
+      }
     } finally {
       bus.close();
     }

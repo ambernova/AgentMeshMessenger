@@ -186,7 +186,7 @@ describe("v0.4.0: Autonomous External Wake (Claude Code & Codex), Stop Idle Hook
     }
   });
 
-  it("defers busy Claude Code session without burning retries, then auto-wakes once Stop marks it idle", async () => {
+  it("defers busy Codex session without burning retries then auto-wakes once idle, and yields/notifies safely for Claude Code without CLI forks", async () => {
     const home = makeTempHome({ external_push_mode: "wake" });
     const claudeUuid = "5b6ff1e2-51b1-455b-9aad-017f27d3e417";
     const codexUuid = "01a2c8ab-98e9-75f2-b6aa-6f9f4a19ebd6";
@@ -197,21 +197,28 @@ describe("v0.4.0: Autonomous External Wake (Claude Code & Codex), Stop Idle Hook
       workspace_paths: ["/ws/repo-codex"],
       cwd: "/ws/repo-codex",
       client_type: "codex",
-      live_run_state: "RUN_STATE_IDLE",
+      live_run_state: "RUN_STATE_RUNNING",
     });
     bus.registerOrTouchSession({
       conversation_id: `claude-${claudeUuid}`,
       workspace_paths: ["/ws/repo-claude"],
       cwd: "/ws/repo-claude",
       client_type: "claude-code",
-      live_run_state: "RUN_STATE_RUNNING",
+      live_run_state: "RUN_STATE_IDLE",
     });
 
-    const sent = bus.sendMessage({
-      conversation_id: `codex-${codexUuid}`,
-      to_project: "repo-claude",
+    const sentToCodex = bus.sendMessage({
+      conversation_id: `claude-${claudeUuid}`,
+      to_project: "repo-codex",
       topic: "api-v4-contract",
       body: "Updated response schema in commit abc1234. Please update client types.",
+      status: "OPEN",
+    });
+    const sentToClaude = bus.sendMessage({
+      conversation_id: `codex-${codexUuid}`,
+      to_project: "repo-claude",
+      topic: "claude-no-fork-test",
+      body: "Without a live asyncRewake waiter, router must notify instead of spawning CLI copies.",
       status: "OPEN",
     });
     bus.close();
@@ -223,39 +230,39 @@ describe("v0.4.0: Autonomous External Wake (Claude Code & Codex), Stop Idle Hook
       externalDispatcher: ext,
     });
 
-    // Tick 1: Claude is busy (RUN_STATE_RUNNING) -> deferred cleanly with 0 attempts burned
+    // Tick 1: Codex is busy -> deferred with 0 attempts burned; Claude has no live waiter -> safe 1-time OS notify (zero CLI wakes)
     const t1 = await router.tickOnce();
-    assert.deepEqual(t1.deferred_busy, [sent.message.id]);
+    assert.deepEqual(t1.deferred_busy, [sentToCodex.message.id]);
+    assert.deepEqual(t1.notified_external, [sentToClaude.message.id]);
     assert.equal(ext.wakes.length, 0);
 
     const busMid = new MessageBus(home);
-    const statusMid = busMid.getDeliveryStatus(sent.message.id);
+    const statusMid = busMid.getDeliveryStatus(sentToCodex.message.id);
     assert.equal(statusMid.attempts, 0);
     assert.equal(statusMid.last_error, "TARGET_BUSY_RUNNING");
-    // Simulate Stop hook marking Claude idle
-    busMid.updateSessionRuntimeMetadata(`claude-${claudeUuid}`, {
+    // Simulate Stop hook marking Codex idle
+    busMid.updateSessionRuntimeMetadata(`codex-${codexUuid}`, {
       live_run_state: "RUN_STATE_IDLE",
     });
     busMid.close();
 
-    // Tick 2 (after 2s backoff): wakes Claude automatically with exact native UUID
+    // Tick 2 (after backoff): wakes Codex automatically with exact native UUID
     const futureIso = new Date(Date.now() + 5_000).toISOString();
     const t2 = await router.tickOnce(futureIso);
-    assert.deepEqual(t2.woken_external, [sent.message.id]);
-    assert.deepEqual(t2.dispatched, [sent.message.id]);
+    assert.deepEqual(t2.woken_external, [sentToCodex.message.id]);
+    assert.deepEqual(t2.dispatched, [sentToCodex.message.id]);
     assert.equal(ext.wakes.length, 1);
-    assert.equal(ext.wakes[0]!.clientType, "claude-code");
-    assert.equal(ext.wakes[0]!.nativeSessionId, claudeUuid);
-    assert.equal(ext.wakes[0]!.claudeWakeMode, "bg");
-    assert.ok(ext.wakes[0]!.prompt.includes(sent.message.id));
-    assert.equal(ext.notifications.length, 1);
-    assert.ok(ext.notifications[0]!.title.includes("Woke claude-code"));
+    assert.equal(ext.wakes[0]!.clientType, "codex");
+    assert.equal(ext.wakes[0]!.nativeSessionId, codexUuid);
+    assert.ok(ext.wakes[0]!.prompt.includes(sentToCodex.message.id));
+    assert.ok(ext.notifications.some((n) => n.title.includes("Woke codex")));
 
-    // Tick 3: idempotent — already dispatched, zero duplicate wakes or notifications
+    // Tick 3: idempotent — already dispatched / notified, zero duplicate wakes or notifications
+    const notifCountBefore = ext.notifications.length;
     const t3 = await router.tickOnce(new Date(Date.now() + 10_000).toISOString());
     assert.equal(t3.woken_external.length, 0);
     assert.equal(ext.wakes.length, 1);
-    assert.equal(ext.notifications.length, 1);
+    assert.equal(ext.notifications.length, notifCountBefore);
   });
 
   it("never wakes NEEDS-OWNER held messages, fires one-time Owner Approval OS alert, and falls back to OS notify for non-wakeable clients", async () => {

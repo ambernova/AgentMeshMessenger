@@ -177,8 +177,9 @@ describe("Phase 2 Active Push Sidecar Router", () => {
     assert.equal(m3.delivery.state, "held_owner");
     assert.equal(m3.delivery.hold_reason, "MAX_HOPS_EXCEEDED");
 
-    // Ack m0/m1/m2 so only held items exist
-    bus.ackMessages({ conversation_id: "conv-b", message_ids: [m0.message.id, m1.message.id, m2.message.id] });
+    // Ack m0/m1/m2 by their respective recipients so only held items exist
+    bus.ackMessages({ conversation_id: "conv-b", message_ids: [m0.message.id, m2.message.id] });
+    bus.ackMessages({ conversation_id: "conv-a", message_ids: [m1.message.id] });
     bus.close();
 
     const client = new MockRuntimeClient();

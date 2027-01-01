@@ -241,64 +241,12 @@ export class LiveExternalDispatcher implements ExternalDispatcher {
     }
 
     if (req.clientType === "claude-code") {
-      if (req.claudeWakeMode === "bg") {
-        try {
-          const res = await execFileAsync(
-            "claude",
-            ["--bg", "--resume", req.nativeSessionId, req.prompt],
-            { cwd: req.cwd, timeoutMs: 25_000 },
-          );
-          const combined = `${res.stdout}\n${res.stderr}`.trim();
-          if (/already running|started a copy|new copy/i.test(combined)) {
-            throw new Error(
-              `SESSION_ALREADY_RUNNING_FORK_AVOIDED: Claude session ${req.nativeSessionId} is already open in Desktop/CLI`,
-            );
-          }
-          return {
-            method: "claude-bg-resume",
-            output: res.stdout.trim().slice(0, 300),
-          };
-        } catch (bgErr) {
-          const bgMsg = bgErr instanceof Error ? bgErr.message : String(bgErr);
-          if (bgMsg.includes("SESSION_ALREADY_RUNNING_FORK_AVOIDED")) {
-            throw bgErr;
-          }
-          // Fallback to detached print-mode resume with safe permission mode
-          await spawnDetached(
-            "claude",
-            [
-              "-p",
-              "--resume",
-              req.nativeSessionId,
-              "--permission-mode",
-              req.claudePermissionMode,
-              req.prompt,
-            ],
-            req.cwd,
-          );
-          return {
-            method: "claude-print-resume-fallback",
-            output: `fallback after bg error: ${bgErr instanceof Error ? bgErr.message : String(bgErr)}`.slice(0, 300),
-          };
-        }
-      }
-
-      // Explicit print-mode detached resume (never uses --dangerously-skip-permissions)
-      await spawnDetached(
-        "claude",
-        [
-          "-p",
-          "--resume",
-          req.nativeSessionId,
-          "--permission-mode",
-          req.claudePermissionMode,
-          req.prompt,
-        ],
-        req.cwd,
+      // Never spawn `claude --bg --resume` or `claude -p --resume` against an open
+      // Claude Desktop / CLI session (it forks competing copies and can collide with edits).
+      // Claude Code autonomous wake is handled in-place by the `asyncRewake: true` hook waiter.
+      throw new Error(
+        `CLAUDE_CLI_WAKE_RETIRED: Claude Code wake uses the native asyncRewake hook waiter rather than spawning claude CLI copies (session ${req.nativeSessionId}).`,
       );
-      return {
-        method: "claude-print-resume",
-      };
     }
 
     throw new Error(

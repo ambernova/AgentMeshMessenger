@@ -109,21 +109,46 @@ async function main(): Promise<void> {
   // Ensure DB and schema migrations are initialized once at startup.
   const initBus = new MessageBus(args.dataDir);
   let boundConversationId: string | undefined;
-  let boundToExistingNative = false;
+  let boundToExplicitNative = false;
   try {
     if (isExternalClient || args.agentOnly) {
       const clientType = normalizedClient ?? "mcp";
       const resolvedCwd = resolve(args.cwd ?? process.cwd());
-      const existingNative = !args.sessionId?.trim()
-        ? initBus.findActiveNativeSessionForWorkspace(clientType, resolvedCwd)
-        : null;
-      if (existingNative) {
-        boundConversationId = existingNative.conversation_id;
-        boundToExistingNative = true;
+      const envClaudeRaw =
+        clientType === "claude-code"
+          ? process.env.CLAUDE_CODE_SESSION_ID?.trim()
+          : undefined;
+      const envClaudeId = envClaudeRaw
+        ? envClaudeRaw.startsWith("claude-")
+          ? envClaudeRaw
+          : `claude-${envClaudeRaw}`
+        : undefined;
+      const explicitSessionId = args.sessionId?.trim() || envClaudeId;
+
+      if (explicitSessionId) {
+        boundToExplicitNative = true;
+        // If hooks already registered this exact native session (potentially in a git
+        // worktree cwd while MCP spawned in the main repo), touch without clobbering cwd.
+        const touched = initBus.touchExistingSession(explicitSessionId);
+        if (touched) {
+          boundConversationId = touched.conversation_id;
+        } else {
+          const session = initBus.registerOrTouchSession({
+            conversation_id: explicitSessionId,
+            workspace_paths: [resolvedCwd],
+            cwd: resolvedCwd,
+            client_type: clientType,
+            role: args.role ?? null,
+            title:
+              args.title ??
+              `${formatClientDisplayName(clientType)} (${resolvedCwd.split(/[\\/]/).filter(Boolean).pop() ?? "workspace"})`,
+            reactivate_archived: true,
+          });
+          boundConversationId = session.conversation_id;
+        }
       } else {
-        const sessionId =
-          args.sessionId?.trim() ||
-          `${clientType}-${randomBytes(4).toString("hex")}`;
+        // Strict isolated fallback: never guess or bind to another session by cwd.
+        const sessionId = `${clientType}-${randomBytes(4).toString("hex")}`;
         const session = initBus.registerOrTouchSession({
           conversation_id: sessionId,
           workspace_paths: [resolvedCwd],
@@ -150,7 +175,7 @@ async function main(): Promise<void> {
 
   // Archive ephemeral synthetic external sessions cleanly when the MCP client closes stdio
   const isSyntheticEphemeral = Boolean(
-    boundConversationId && !args.sessionId?.trim() && !boundToExistingNative,
+    boundConversationId && !boundToExplicitNative,
   );
   let cleanedUp = false;
   const archiveSyntheticOnExit = () => {

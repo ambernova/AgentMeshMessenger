@@ -1,6 +1,11 @@
 import { MessageBus } from "../core/bus.js";
 import { LiveAntigravityClient } from "../router/client.js";
-import { buildHookOutput, readStdinJson, type HookStdinPayload } from "./format.js";
+import {
+  buildHookOutput,
+  readStdinJson,
+  writeFdSync,
+  type HookStdinPayload,
+} from "./format.js";
 
 function parseDataDirArg(argv: string[]): string | undefined {
   for (let i = 0; i < argv.length; i++) {
@@ -53,6 +58,8 @@ async function main(): Promise<void> {
         Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [],
         payload.cwd,
         payload.modelName ?? null,
+        "antigravity",
+        { reactivateArchived: true },
       );
       if (metaTitle || metaRunState) {
         bus.updateSessionRuntimeMetadata(conversationId, {
@@ -61,7 +68,15 @@ async function main(): Promise<void> {
         });
       }
       const output = buildHookOutput(result, bus.getConfig());
-      process.stdout.write(`${JSON.stringify(output)}\n`);
+      try {
+        writeFdSync(1, `${JSON.stringify(output)}\n`);
+      } catch {
+        bus.releaseHookDeliveryClaim(
+          conversationId,
+          result.claimed_deliveries,
+          result.held_messages.map((h) => h.id),
+        );
+      }
     } finally {
       bus.close();
     }

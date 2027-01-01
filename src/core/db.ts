@@ -235,6 +235,24 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE notification_receipts_v8 RENAME TO notification_receipts;
     `,
   },
+  {
+    version: 9,
+    name: "session_lifecycle_and_wake_waiters",
+    sql: `
+      ALTER TABLE sessions ADD COLUMN owner_opt_out INTEGER NOT NULL DEFAULT 0;
+
+      CREATE TABLE IF NOT EXISTS wake_waiters (
+        conversation_id TEXT PRIMARY KEY,
+        pid INTEGER NOT NULL,
+        lease_token TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_wake_waiters_heartbeat
+        ON wake_waiters (heartbeat_at);
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

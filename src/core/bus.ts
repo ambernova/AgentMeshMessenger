@@ -71,6 +71,8 @@ export interface RegisterSessionInput {
   live_run_state?: string | null;
   is_subagent?: boolean;
   parent_conversation_id?: string | null;
+  /** When true (e.g. SessionStart / active hook), unarchive a non-subagent session archived by SessionEnd and restore accept_incoming unless owner opted out. */
+  reactivate_archived?: boolean;
 }
 
 export interface SessionRuntimeMetadata {
@@ -175,13 +177,21 @@ export interface AckResult {
   already_acked_ids: string[];
   not_found_ids: string[];
   held_ids: string[];
+  unauthorized_ids: string[];
   notification_message_ids: string[];
+}
+
+export interface ClaimedDeliveryRollback {
+  message_id: string;
+  was_untargeted: boolean;
+  was_pending: boolean;
 }
 
 export interface PreInvocationCheckResult {
   session: SessionRecord;
   needs_identity_injection: boolean;
   deliverable_messages: MessageWithDelivery[];
+  claimed_deliveries: ClaimedDeliveryRollback[];
   held_messages: Array<{
     id: string;
     thread_id: string;
@@ -537,6 +547,7 @@ export class MessageBus {
 
       if (existing) {
         const aliasChanged = existing.project_alias !== alias;
+        const reactivate = input.reactivate_archived ? 1 : 0;
         this.db
           .prepare(
             `UPDATE sessions
@@ -551,7 +562,12 @@ export class MessageBus {
                  live_state_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE live_state_updated_at END,
                  is_subagent = CASE WHEN ? = 1 THEN 1 ELSE is_subagent END,
                  parent_conversation_id = COALESCE(?, parent_conversation_id),
-                 accept_incoming = CASE WHEN ? = 1 THEN 0 ELSE accept_incoming END,
+                 is_archived = CASE WHEN ? = 1 AND ? = 0 AND is_subagent = 0 THEN 0 ELSE is_archived END,
+                 accept_incoming = CASE
+                   WHEN ? = 1 THEN 0
+                   WHEN ? = 1 AND is_subagent = 0 AND COALESCE(owner_opt_out, 0) = 0 THEN 1
+                   ELSE accept_incoming
+                 END,
                  identity_injected_at = CASE WHEN ? = 1 THEN NULL ELSE identity_injected_at END,
                  last_seen_at = ?
              WHERE conversation_id = ?`,
@@ -569,7 +585,10 @@ export class MessageBus {
             now,
             input.is_subagent ? 1 : 0,
             input.parent_conversation_id ?? null,
+            reactivate,
             input.is_subagent ? 1 : 0,
+            input.is_subagent ? 1 : 0,
+            reactivate,
             aliasChanged ? 1 : 0,
             now,
             input.conversation_id,
@@ -663,11 +682,20 @@ export class MessageBus {
         .prepare(
           `UPDATE sessions
            SET is_archived = ?,
-               accept_incoming = CASE WHEN ? = 1 THEN 0 ELSE accept_incoming END,
+               accept_incoming = CASE
+                 WHEN ? = 1 THEN 0
+                 WHEN is_subagent = 0 AND COALESCE(owner_opt_out, 0) = 0 THEN 1
+                 ELSE accept_incoming
+               END,
                live_run_state = CASE WHEN ? = 1 THEN 'NOT_FOUND' ELSE live_run_state END
            WHERE conversation_id = ?`,
         )
         .run(archived ? 1 : 0, archived ? 1 : 0, archived ? 1 : 0, conversationId);
+      if (archived) {
+        this.db
+          .prepare("DELETE FROM wake_waiters WHERE conversation_id = ?")
+          .run(conversationId);
+      }
       const updated = this.db
         .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
         .get(conversationId) as unknown as SessionRow;
@@ -844,31 +872,109 @@ export class MessageBus {
   }
 
   /**
-   * Finds the most recently active non-archived, non-subagent native UUID session
-   * (non-synthetic) for an external client in the exact same workspace cwd.
-   * Allows stdio MCP servers (which don't receive Claude/Codex session_id) to bind
-   * directly to the hook-registered native session instead of creating a mismatched synthetic ID.
+   * Touches last_seen_at for an already-registered session without overwriting its
+   * hook-registered workspace path or title (important for worktree MCP bridges).
    */
-  findActiveNativeSessionForWorkspace(
-    clientType: string,
-    cwd: string,
-  ): SessionRecord | null {
-    const normalizedCwd = normalizePath(cwd);
-    if (!normalizedCwd || clientType === "antigravity") return null;
-    const syntheticRe = /^(claude-code|codex|cursor|mcp)-[0-9a-f]{8}$/i;
-    const rows = this.db
+  touchExistingSession(conversationId: string): SessionRecord | null {
+    const now = new Date().toISOString();
+    return withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(conversationId) as SessionRow | undefined;
+      if (!existing) return null;
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET is_archived = CASE WHEN is_subagent = 0 THEN 0 ELSE is_archived END,
+               accept_incoming = CASE WHEN is_subagent = 0 AND COALESCE(owner_opt_out, 0) = 0 THEN 1 ELSE accept_incoming END,
+               last_seen_at = ?
+           WHERE conversation_id = ?`,
+        )
+        .run(now, conversationId);
+      const updated = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(conversationId) as unknown as SessionRow;
+      return mapSessionRow(updated);
+    });
+  }
+
+  /**
+   * Single-waiter-per-session lease management for Claude Code `asyncRewake: true` hooks.
+   */
+  acquireWakeLease(conversationId: string, pid: number, leaseToken: string): void {
+    const now = new Date().toISOString();
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO wake_waiters (conversation_id, pid, lease_token, started_at, heartbeat_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(conversation_id) DO UPDATE SET
+             pid = excluded.pid,
+             lease_token = excluded.lease_token,
+             started_at = excluded.started_at,
+             heartbeat_at = excluded.heartbeat_at`,
+        )
+        .run(conversationId, pid, leaseToken, now, now);
+    });
+  }
+
+  refreshWakeLease(conversationId: string, leaseToken: string): boolean {
+    const now = new Date().toISOString();
+    return withImmediateTransaction(this.db, () => {
+      const sess = this.db
+        .prepare("SELECT is_archived, is_subagent FROM sessions WHERE conversation_id = ?")
+        .get(conversationId) as { is_archived: number; is_subagent: number } | undefined;
+      if (sess && (sess.is_archived !== 0 || sess.is_subagent !== 0)) {
+        this.db
+          .prepare("DELETE FROM wake_waiters WHERE conversation_id = ? AND lease_token = ?")
+          .run(conversationId, leaseToken);
+        return false;
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE wake_waiters
+           SET heartbeat_at = ?
+           WHERE conversation_id = ? AND lease_token = ?`,
+        )
+        .run(now, conversationId, leaseToken);
+      return Number(res.changes) > 0;
+    });
+  }
+
+  releaseWakeLease(conversationId: string, leaseToken?: string): void {
+    withImmediateTransaction(this.db, () => {
+      if (leaseToken) {
+        this.db
+          .prepare("DELETE FROM wake_waiters WHERE conversation_id = ? AND lease_token = ?")
+          .run(conversationId, leaseToken);
+      } else {
+        this.db
+          .prepare("DELETE FROM wake_waiters WHERE conversation_id = ?")
+          .run(conversationId);
+      }
+    });
+  }
+
+  hasLiveWakeWaiter(conversationId: string, maxAgeSeconds = 30): boolean {
+    const cutoffIso = new Date(Date.now() - maxAgeSeconds * 1000).toISOString();
+    const row = this.db
       .prepare(
-        `SELECT * FROM sessions
-         WHERE is_archived = 0
-           AND is_subagent = 0
-           AND client_type = ?
-           AND cwd = ?
-         ORDER BY last_seen_at DESC
-         LIMIT 10`,
+        `SELECT pid, heartbeat_at FROM wake_waiters
+         WHERE conversation_id = ? AND heartbeat_at >= ?`,
       )
-      .all(clientType, normalizedCwd) as unknown as SessionRow[];
-    const nativeRow = rows.find((r) => !syntheticRe.test(r.conversation_id));
-    return nativeRow ? mapSessionRow(nativeRow) : null;
+      .get(conversationId, cutoffIso) as { pid: number; heartbeat_at: string } | undefined;
+    if (!row) return false;
+    if (row.pid > 0) {
+      try {
+        process.kill(row.pid, 0);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ESRCH") {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   updateSessionRegistration(input: UpdateSessionInput): SessionRecord {
@@ -897,10 +1003,22 @@ export class MessageBus {
       this.db
         .prepare(
           `UPDATE sessions
-           SET role = ?, topics_json = ?, accept_incoming = ?, last_seen_at = ?
+           SET role = ?,
+               topics_json = ?,
+               accept_incoming = ?,
+               owner_opt_out = CASE WHEN ? IS NOT NULL THEN ? ELSE owner_opt_out END,
+               last_seen_at = ?
            WHERE conversation_id = ?`,
         )
-        .run(role, topicsJson, acceptIncoming, now, input.conversation_id);
+        .run(
+          role,
+          topicsJson,
+          acceptIncoming,
+          input.accept_incoming !== undefined ? 1 : null,
+          input.accept_incoming === false ? 1 : 0,
+          now,
+          input.conversation_id,
+        );
 
       const updated = this.db
         .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
@@ -1259,38 +1377,10 @@ export class MessageBus {
       params.push(new Date().toISOString());
     }
     if (query.conversation_id && !query.include_held_bodies) {
-      // For external clients (Claude Code / Codex), stdio MCP connections may have a
-      // synthetic ID while hooks register the native UUID in the exact same (client_type, cwd).
-      // Include sibling sessions in the same workspace so messages addressed to the native UUID
-      // are never hidden from bus_inbox().
-      const targetIds = new Set<string>([query.conversation_id]);
-      if (
-        callerSession &&
-        callerSession.client_type &&
-        callerSession.client_type !== "antigravity" &&
-        callerSession.cwd
-      ) {
-        const siblings = this.db
-          .prepare(
-            `SELECT conversation_id FROM sessions
-             WHERE is_archived = 0
-               AND is_subagent = 0
-               AND client_type = ?
-               AND cwd = ?`,
-          )
-          .all(callerSession.client_type, callerSession.cwd) as Array<{
-          conversation_id: string;
-        }>;
-        for (const sib of siblings) {
-          targetIds.add(sib.conversation_id);
-        }
-      }
-      const idList = Array.from(targetIds);
-      const placeholders = idList.map(() => "?").join(", ");
       conditions.push(
-        `(d.target_conversation_id IS NULL OR d.target_conversation_id IN (${placeholders}))`,
+        "(d.target_conversation_id IS NULL OR d.target_conversation_id = ?)",
       );
-      params.push(...idList);
+      params.push(query.conversation_id);
       if (sessionRole) {
         conditions.push("(d.to_role IS NULL OR d.to_role = ?)");
         params.push(sessionRole);
@@ -1705,6 +1795,7 @@ export class MessageBus {
     const already_acked_ids: string[] = [];
     const not_found_ids: string[] = [];
     const held_ids: string[] = [];
+    const unauthorized_ids: string[] = [];
     const notification_message_ids: string[] = [];
 
     withImmediateTransaction(this.db, () => {
@@ -1714,6 +1805,14 @@ export class MessageBus {
           .get(msgId) as unknown as JoinedMessageRow | undefined;
         if (!joined) {
           not_found_ids.push(msgId);
+          continue;
+        }
+        const wrongProject = joined.d_to_project !== session.project_alias;
+        const wrongTarget =
+          Boolean(joined.d_target_conversation_id) &&
+          joined.d_target_conversation_id !== input.conversation_id;
+        if (wrongProject || wrongTarget) {
+          unauthorized_ids.push(msgId);
           continue;
         }
         if (joined.d_state === "held_owner") {
@@ -1810,6 +1909,14 @@ export class MessageBus {
       }
     });
 
+    if (unauthorized_ids.length > 0) {
+      this.audit.log("ack_unauthorized_blocked", {
+        conversation_id: input.conversation_id,
+        project_alias: session.project_alias,
+        message_ids: unauthorized_ids,
+      });
+    }
+
     if (acked_ids.length > 0) {
       this.audit.log("messages_acked", {
         conversation_id: input.conversation_id,
@@ -1824,14 +1931,16 @@ export class MessageBus {
       already_acked_ids,
       not_found_ids,
       held_ids,
+      unauthorized_ids,
       notification_message_ids,
     };
   }
 
   /**
-   * Used by PreInvocation (invocationNum === 0) and SessionStart.
+   * Used by PreInvocation (invocationNum === 0), SessionStart, and external hooks.
    * Atomically fetches uninjected deliverable messages + held banners for this
-   * session and records injection_receipts so each message is injected at most once.
+   * session, marks pending deliveries as dispatched, optionally claims untargeted
+   * deliveries exclusively so multiple sessions never race, and records injection_receipts.
    */
   collectForHookInjection(
     conversationId: string,
@@ -1839,6 +1948,10 @@ export class MessageBus {
     cwd?: string,
     modelName?: string | null,
     clientType?: string,
+    options?: {
+      exclusiveClaim?: boolean;
+      reactivateArchived?: boolean;
+    },
   ): PreInvocationCheckResult {
     const session = this.registerOrTouchSession({
       conversation_id: conversationId,
@@ -1846,12 +1959,13 @@ export class MessageBus {
       cwd,
       model_name: modelName,
       client_type: clientType,
+      reactivate_archived: options?.reactivateArchived,
     });
 
     const now = new Date().toISOString();
     const needsIdentity = session.identity_injected_at === null;
 
-    const { deliverable, held } = withImmediateTransaction(this.db, () => {
+    const { deliverable, claimed, held } = withImmediateTransaction(this.db, () => {
       if (needsIdentity) {
         this.db
           .prepare(
@@ -1861,7 +1975,11 @@ export class MessageBus {
       }
 
       if (!session.accept_incoming) {
-        return { deliverable: [] as MessageWithDelivery[], held: [] as JoinedMessageRow[] };
+        return {
+          deliverable: [] as MessageWithDelivery[],
+          claimed: [] as ClaimedDeliveryRollback[],
+          held: [] as JoinedMessageRow[],
+        };
       }
 
       const roleCondition = session.role
@@ -1901,9 +2019,59 @@ export class MessageBus {
         `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
          VALUES (?, ?, ?, ?)`,
       );
+      const claimUntargetedStmt = this.db.prepare(
+        `UPDATE deliveries
+         SET target_conversation_id = ?,
+             state = CASE WHEN state = 'pending' THEN 'dispatched' ELSE state END,
+             dispatched_at = COALESCE(dispatched_at, ?),
+             updated_at = ?
+         WHERE message_id = ?
+           AND target_conversation_id IS NULL
+           AND state IN ('pending', 'dispatched')`,
+      );
+      const markDispatchedStmt = this.db.prepare(
+        `UPDATE deliveries
+         SET state = 'dispatched',
+             dispatched_at = COALESCE(dispatched_at, ?),
+             updated_at = ?
+         WHERE message_id = ?
+           AND state = 'pending'`,
+      );
+
+      const claimedDeliverable: MessageWithDelivery[] = [];
+      const claimedRollbacks: ClaimedDeliveryRollback[] = [];
 
       for (const row of deliverableRows) {
+        const wasUntargeted = row.d_target_conversation_id === null;
+        const wasPending = row.d_state === "pending";
+        const shouldClaimExclusive =
+          wasUntargeted && Boolean(options?.exclusiveClaim);
+
+        if (shouldClaimExclusive) {
+          const res = claimUntargetedStmt.run(conversationId, now, now, row.m_id);
+          if (Number(res.changes) === 0) {
+            continue;
+          }
+        } else if (wasPending) {
+          markDispatchedStmt.run(now, now, row.m_id);
+        }
+
         insertReceipt.run(row.m_id, conversationId, "message", now);
+        claimedRollbacks.push({
+          message_id: row.m_id,
+          was_untargeted: shouldClaimExclusive,
+          was_pending: wasPending,
+        });
+        const mapped = mapJoinedRow(row);
+        if (shouldClaimExclusive) {
+          mapped.delivery.target_conversation_id = conversationId;
+        }
+        if (wasPending) {
+          mapped.delivery.state = "dispatched";
+          mapped.delivery.dispatched_at = mapped.delivery.dispatched_at ?? now;
+          mapped.delivery.updated_at = now;
+        }
+        claimedDeliverable.push(mapped);
       }
 
       const heldRows = this.db
@@ -1926,7 +2094,8 @@ export class MessageBus {
       }
 
       return {
-        deliverable: deliverableRows.map(mapJoinedRow),
+        deliverable: claimedDeliverable,
+        claimed: claimedRollbacks,
         held: heldRows,
       };
     });
@@ -1947,6 +2116,7 @@ export class MessageBus {
       },
       needs_identity_injection: needsIdentity,
       deliverable_messages: deliverable,
+      claimed_deliveries: claimed,
       held_messages: held.map((h) => ({
         id: h.m_id,
         thread_id: h.m_thread_id,
@@ -1958,6 +2128,201 @@ export class MessageBus {
         created_at: h.m_created_at,
       })),
     };
+  }
+
+  /**
+   * Rolls back hook/waiter injection receipts and delivery claims if stdout/stderr
+   * write fails before the host receives the injected payload.
+   */
+  releaseHookDeliveryClaim(
+    conversationId: string,
+    claimed: ClaimedDeliveryRollback[],
+    heldBannerIds: string[] = [],
+  ): void {
+    if (claimed.length === 0 && heldBannerIds.length === 0) return;
+    const now = new Date().toISOString();
+    withImmediateTransaction(this.db, () => {
+      const delReceipt = this.db.prepare(
+        "DELETE FROM injection_receipts WHERE message_id = ? AND conversation_id = ? AND kind = ?",
+      );
+      for (const item of claimed) {
+        delReceipt.run(item.message_id, conversationId, "message");
+        if (item.was_pending && item.was_untargeted) {
+          this.db
+            .prepare(
+              `UPDATE deliveries
+               SET state = 'pending', dispatched_at = NULL, target_conversation_id = NULL, updated_at = ?
+               WHERE message_id = ? AND state = 'dispatched' AND target_conversation_id = ?`,
+            )
+            .run(now, item.message_id, conversationId);
+        } else if (item.was_pending) {
+          this.db
+            .prepare(
+              `UPDATE deliveries
+               SET state = 'pending', dispatched_at = NULL, updated_at = ?
+               WHERE message_id = ? AND state = 'dispatched'`,
+            )
+            .run(now, item.message_id);
+        } else if (item.was_untargeted) {
+          this.db
+            .prepare(
+              `UPDATE deliveries
+               SET target_conversation_id = NULL, updated_at = ?
+               WHERE message_id = ? AND target_conversation_id = ? AND state != 'acked'`,
+            )
+            .run(now, item.message_id, conversationId);
+        }
+      }
+      for (const heldId of heldBannerIds) {
+        delReceipt.run(heldId, conversationId, "held_banner");
+      }
+    });
+  }
+
+  /**
+   * Atomically claims deliverable non-held, non-explicitly-passive messages for an idle
+   * Claude Code `asyncRewake: true` waiter. Shares `injection_receipts` and atomic
+   * `target_conversation_id` claiming with `UserPromptSubmit` so a message arriving
+   * concurrently with a user prompt is delivered exactly once.
+   */
+  claimDeliverableForWakeWaiter(
+    conversationId: string,
+  ): {
+    session: SessionRecord;
+    messages: MessageWithDelivery[];
+    claimed: ClaimedDeliveryRollback[];
+  } | null {
+    const config = this.getConfig();
+    const now = new Date().toISOString();
+
+    return withImmediateTransaction(this.db, () => {
+      const sessRow = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(conversationId) as SessionRow | undefined;
+      if (!sessRow) return null;
+      const session = mapSessionRow(sessRow);
+      if (session.is_archived || session.is_subagent || !session.accept_incoming) {
+        return null;
+      }
+
+      // Per-project or global on/off gate: only wake when external_push_mode === "wake"
+      if (resolveExternalPushMode(session.project_alias, config) !== "wake") {
+        return null;
+      }
+
+      const roleCondition = session.role
+        ? "(d.to_role IS NULL OR d.to_role = ?)"
+        : "d.to_role IS NULL";
+      const params: string[] = [
+        session.project_alias,
+        now,
+        conversationId,
+        conversationId,
+        conversationId,
+      ];
+      if (session.role) {
+        params.push(session.role);
+      }
+
+      // Never wake on held_owner, explicitly passive (requested_mode = 'passive'), or
+      // threads that have reached max_hops without owner approval.
+      const rows = this.db
+        .prepare(
+          `${JOINED_SELECT}
+           JOIN threads t ON t.thread_id = m.thread_id
+           WHERE d.to_project = ?
+             AND d.state IN ('pending', 'dispatched')
+             AND d.requested_mode != 'passive'
+             AND (m.hop_count < t.max_hops OR d.approved_at IS NOT NULL)
+             AND (d.deliver_after IS NULL OR d.deliver_after <= ?)
+             AND (d.target_conversation_id IS NULL OR d.target_conversation_id = ?)
+             AND m.from_conversation_id != ?
+             AND NOT EXISTS (
+               SELECT 1 FROM injection_receipts ir
+               WHERE ir.message_id = m.id
+                 AND ir.conversation_id = ?
+                 AND ir.kind = 'message'
+             )
+             AND ${roleCondition}
+           ORDER BY m.seq ASC`,
+        )
+        .all(...params) as unknown as JoinedMessageRow[];
+
+      if (rows.length === 0) {
+        return null;
+      }
+
+      const insertReceipt = this.db.prepare(
+        `INSERT OR IGNORE INTO injection_receipts (message_id, conversation_id, kind, injected_at)
+         VALUES (?, ?, 'message', ?)`,
+      );
+      const claimUntargetedStmt = this.db.prepare(
+        `UPDATE deliveries
+         SET target_conversation_id = ?,
+             state = CASE WHEN state = 'pending' THEN 'dispatched' ELSE state END,
+             dispatched_at = COALESCE(dispatched_at, ?),
+             updated_at = ?
+         WHERE message_id = ?
+           AND target_conversation_id IS NULL
+           AND state IN ('pending', 'dispatched')`,
+      );
+      const markDispatchedStmt = this.db.prepare(
+        `UPDATE deliveries
+         SET state = 'dispatched',
+             dispatched_at = COALESCE(dispatched_at, ?),
+             updated_at = ?
+         WHERE message_id = ?
+           AND state = 'pending'`,
+      );
+
+      const claimedMessages: MessageWithDelivery[] = [];
+      const claimedRollbacks: ClaimedDeliveryRollback[] = [];
+
+      for (const row of rows) {
+        const wasUntargeted = row.d_target_conversation_id === null;
+        const wasPending = row.d_state === "pending";
+
+        if (wasUntargeted) {
+          const res = claimUntargetedStmt.run(conversationId, now, now, row.m_id);
+          if (Number(res.changes) === 0) {
+            continue;
+          }
+        } else if (wasPending) {
+          markDispatchedStmt.run(now, now, row.m_id);
+        }
+
+        insertReceipt.run(row.m_id, conversationId, now);
+        claimedRollbacks.push({
+          message_id: row.m_id,
+          was_untargeted: wasUntargeted,
+          was_pending: wasPending,
+        });
+        const mapped = mapJoinedRow(row);
+        mapped.delivery.target_conversation_id = conversationId;
+        if (wasPending) {
+          mapped.delivery.state = "dispatched";
+          mapped.delivery.dispatched_at = mapped.delivery.dispatched_at ?? now;
+          mapped.delivery.updated_at = now;
+        }
+        claimedMessages.push(mapped);
+      }
+
+      if (claimedMessages.length === 0) {
+        return null;
+      }
+
+      this.audit.log("external_async_rewake_claimed", {
+        conversation_id: conversationId,
+        project_alias: session.project_alias,
+        message_ids: claimedMessages.map((m) => m.message.id),
+      });
+
+      return {
+        session,
+        messages: claimedMessages,
+        claimed: claimedRollbacks,
+      };
+    });
   }
 
   /**
