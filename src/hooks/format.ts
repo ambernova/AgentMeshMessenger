@@ -133,8 +133,12 @@ function formatDeliverableMessages(
   }
 
   const idsList = items.map((i) => `"${i.message.id}"`).join(", ");
+  const isExternalTarget =
+    targetSession?.client_type && targetSession.client_type !== "antigravity";
   modelLines.push(
-    `After reviewing/handling, call \`bus_ack\` with \`message_ids: [${idsList}]\` and your \`conversation_id\`.`,
+    isExternalTarget
+      ? `After reviewing/handling, call \`bus_ack\` with \`message_ids: [${idsList}]\` (you may omit \`conversation_id\`; your MCP connection auto-binds it).`
+      : `After reviewing/handling, call \`bus_ack\` with \`message_ids: [${idsList}]\` and your \`conversation_id\`.`,
   );
 
   return {
@@ -165,9 +169,13 @@ export function buildHookOutput(
   const steps: InjectSystemMessageStep[] = [];
 
   if (result.needs_identity_injection) {
+    const isExternal =
+      result.session.client_type && result.session.client_type !== "antigravity";
     steps.push({
       systemMessage: {
-        systemMessage: `[agy-messenger] Session registered: project="${result.session.project_alias}", conversation_id="${result.session.conversation_id}". Pass conversation_id="${result.session.conversation_id}" when calling bus_send, bus_ack, or bus_register_session.`,
+        systemMessage: isExternal
+          ? `[agy-messenger] Session registered: project="${result.session.project_alias}", conversation_id="${result.session.conversation_id}". Your MCP connection auto-binds this workspace session; omit conversation_id (or pass "${result.session.conversation_id}") when calling bus_send, bus_inbox, or bus_ack.`
+          : `[agy-messenger] Session registered: project="${result.session.project_alias}", conversation_id="${result.session.conversation_id}". Pass conversation_id="${result.session.conversation_id}" when calling bus_send, bus_ack, or bus_register_session.`,
       },
     });
   }

@@ -136,9 +136,32 @@ export function createMessengerMcpServer(
         .min(1)
         .describe("Caller's Antigravity conversation_id (injected by SessionStart/PreInvocation).");
 
+  function isSameWorkspaceExternalSibling(requestedId: string): boolean {
+    if (!boundId) return false;
+    try {
+      return withBus((bus) => {
+        const boundSess = bus.getSession(boundId);
+        const reqSess = bus.getSession(requestedId);
+        if (!boundSess || !reqSess) return false;
+        if (reqSess.is_archived || reqSess.is_subagent) return false;
+        if (boundSess.client_type === "antigravity") return false;
+        return (
+          boundSess.client_type === reqSess.client_type &&
+          Boolean(boundSess.cwd) &&
+          boundSess.cwd === reqSess.cwd
+        );
+      });
+    } catch {
+      return false;
+    }
+  }
+
   function resolveCallerConversationId(requestedId: string | undefined): string {
     if (boundId) {
       if (requestedId && requestedId !== boundId) {
+        if (isSameWorkspaceExternalSibling(requestedId)) {
+          return requestedId;
+        }
         throw new BusError(
           "SENDER_SPOOF_BLOCKED",
           `This external MCP connection (${options.clientType ?? "mcp"}) is bound to session '${boundId}' and cannot impersonate '${requestedId}'.`,
@@ -155,6 +178,9 @@ export function createMessengerMcpServer(
   function resolveOptionalConversationId(requestedId: string | undefined): string | undefined {
     if (boundId) {
       if (requestedId && requestedId !== boundId) {
+        if (isSameWorkspaceExternalSibling(requestedId)) {
+          return requestedId;
+        }
         throw new BusError(
           "SENDER_SPOOF_BLOCKED",
           `This external MCP connection (${options.clientType ?? "mcp"}) is bound to session '${boundId}' and cannot impersonate '${requestedId}'.`,
