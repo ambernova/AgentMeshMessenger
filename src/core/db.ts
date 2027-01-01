@@ -330,7 +330,19 @@ export function runMigrations(db: DatabaseSync): void {
       if (exists) {
         return;
       }
-      db.exec(migration.sql);
+      try {
+        db.exec(migration.sql);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          migration.name === "messages_fts5_search" &&
+          /no such module:\s*fts5/i.test(msg)
+        ) {
+          // Node.js 22.5–22.15 builds omit SQLITE_ENABLE_FTS5; gracefully fall back to LIKE search.
+        } else {
+          throw err;
+        }
+      }
       db.prepare(
         "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
       ).run(migration.version, migration.name, new Date().toISOString());
