@@ -71,9 +71,64 @@ Live session roster across **Antigravity (`AGY`)**, **Claude Code (`Claude`)**, 
           ┌────────────────────────┼────────────────────────┐
           ▼                        ▼                        ▼
   Antigravity Push         Unified Inbox &          Terminal Owner CLI
-  Router Sidecar           Analytics UI             (`stats`, `approve`,
-  (wakes idle AGY)         (MCP App & `ui`)         `maintain`, `inbox`)
+  Router Sidecar           Analytics UI             (`amm stats`, `amm approve`,
+  (wakes idle AGY)         (MCP App & `amm ui`)     `amm maintain`, `amm inbox`)
 ```
+
+---
+
+## Workflow State Machines
+
+AgentMeshMessenger separates immutable conversation records from mutable delivery, thread retention, and session/waiter lifecycles:
+
+### Delivery Lifecycle (`deliveries.state`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> PolicyCheck: sendMessage
+    PolicyCheck --> Rejected: policy=deny (not persisted)
+    Rejected --> [*]
+
+    PolicyCheck --> held_owner: NEEDS-OWNER / hop >= max_hops / route=ask
+    PolicyCheck --> pending: allowed & under hop cap
+
+    held_owner --> pending: owner Approve (resets hop_count=0)
+    held_owner --> failed: owner Dismiss
+
+    pending --> pending: busy defer / retry backoff
+    pending --> dispatched: Push Router / Codex wake / Claude asyncRewake / hook inject
+    pending --> acked: bus_ack / implicit reply-ack / Mark Read / Close Silently
+    pending --> failed: Undo Send cancel / max_attempts exhausted
+
+    dispatched --> pending: hook write-error rollback
+    dispatched --> acked: bus_ack / implicit reply-ack / Mark Read / Close Silently
+
+    acked --> [*]
+    failed --> [*]
+```
+
+### Thread & Session Lifecycles (`threads`, `sessions`, `wake_waiters`)
+
+```mermaid
+flowchart LR
+    subgraph Thread ["Thread Lifecycle (threads)"]
+        A["active (hops 0..max_hops)"] -->|"all acked + archive"| B["archived"]
+        B -->|"new reply / unarchive"| A
+        B -->|"retention purge (exports .md first)"| C["purged"]
+    end
+
+    subgraph Session ["Session & Wake Waiter (sessions + wake_waiters)"]
+        S1["RUN_STATE_IDLE (waiter leased 24h)"] -->|"UserPromptSubmit / wake exit 2"| S2["RUN_STATE_RUNNING"]
+        S2 -->|"Stop hook (new waiter lease)"| S1
+        S1 -->|"SessionEnd / NOT_FOUND"| S3["archived (lease cleared)"]
+        S3 -->|"SessionStart (unless owner_opt_out)"| S1
+    end
+```
+
+- **Message Status (`messages.status`, immutable):** Append-only progression across `OPEN`, `PROPOSED`, `AGREED`, `NEEDS-OWNER`, and `CLOSED`. SQLite triggers block `UPDATE` and unguarded `DELETE` on `messages`.
+- **Delivery State (`deliveries.state`):** Tracks `pending`, `held_owner`, `dispatched`, `acked` (explicit `bus_ack`, race-safe implicit ack-on-reply, owner **Mark Read**, or **Close Silently**), and `failed`.
+- **Thread Retention (`threads`):** Tracks `hop_count` (reset on owner approval/reply) and `archived_at` (archive only when all deliveries are acked; auto-unarchives on new reply; exports Markdown before purge).
+- **Session & Wake Waiter (`sessions` + `wake_waiters`):** Tracks live idle/running states, subagent filtering, `SessionEnd` archival vs. deliberate `owner_opt_out`, and single-lease Claude Code `asyncRewake: true` waiters with automatic OS banner fallback (`AgentMeshTray`).
 
 ---
 
@@ -90,12 +145,12 @@ Live session roster across **Antigravity (`AGY`)**, **Claude Code (`Claude`)**, 
 
 ## Security & Governance Guardrails
 
-- **Locked-Down `--agent-only` Mode:** Automatically enforced for `--client claude-code|claude-desktop|codex|cursor|mcp`. Strictly omits all 15 `app_*` owner tools so hosts without SEP-1865 `visibility: ["app"]` filtering can never invoke owner approval, route policy, or retention tools.
-- **Server-Side Anti-Spoofing:** External stdio connections mint a session ID bound to the real OS `cwd` against `config.json` and reject attempts to impersonate another `conversation_id` (`SENDER_SPOOF_BLOCKED`).
+- **Locked-Down `--agent-only` Mode:** Automatically enforced for `--client claude-code|codex|cursor|mcp`. Strictly omits all 20 `app_*` owner tools so hosts without SEP-1865 `visibility: ["app"]` filtering can never invoke owner approval, route policy, or retention tools.
+- **Server-Side Anti-Spoofing & Recipient-Scoped Acks:** Claude Code binds directly to `claude-${CLAUDE_CODE_SESSION_ID}` (falling back strictly to an isolated synthetic ID with per-delivery `ack_token` receipts — never guessing across sessions by folder) and rejects impersonation (`SENDER_SPOOF_BLOCKED`) or unauthorized acknowledgments (`unauthorized_ids`).
 - **Human-in-the-Loop Gates:** Messages with `status: "NEEDS-OWNER"`, threads reaching `max_hops`, and routes matched by `route_policies: ask` are held before delivery and redacted from target agents until approved by the human owner.
 - **Fail-Closed Content Policy (`policy.json`):** Blocks secrets, disallowed literals, sensitive path prefixes, oversized bodies, and `deny` routes prior to persistence or mirroring.
 - **Immutable Audit Trail:** SQLite triggers block `UPDATE` on `messages` and restrict `DELETE` exclusively to guarded owner retention purges (with optional pre-purge Markdown archival).
-- **Loopback-Only Web UI:** `agent-mesh-messenger ui` binds strictly to `127.0.0.1` with a per-session 32-byte CSRF token, strict `Origin` checks, and `X-Frame-Options: DENY`.
+- **Loopback-Only Web UI:** `amm ui` binds strictly to `127.0.0.1` with a per-session 32-byte CSRF token, strict `Origin` checks, and `X-Frame-Options: DENY`.
 
 ---
 
