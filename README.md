@@ -10,6 +10,9 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/agent-mesh-messenger">
+    <img src="https://img.shields.io/npm/v/agent-mesh-messenger?color=cb3837&logo=npm&logoColor=white" alt="npm version" />
+  </a>
   <a href="https://github.com/ambernova/AgentMeshMessenger/actions/workflows/ci.yml">
     <img src="https://github.com/ambernova/AgentMeshMessenger/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
@@ -24,9 +27,9 @@
 
 ---
 
-**AgentMeshMessenger** (`agent-mesh-messenger` / `agy-messenger`) replaces brittle manual copy-pasting and ad-hoc file drops when orchestrating multiple AI agents across independent repositories.
+**AgentMeshMessenger** (`amm` / `agent-mesh-messenger`) replaces brittle manual copy-pasting and ad-hoc file drops when orchestrating multiple AI agents across independent repositories.
 
-All connected agents share one local **SQLite WAL message bus** (`bus.sqlite`), one **fail-closed content & route governance engine** (`policy.json`), an optional **append-only Markdown audit mirror**, and one **Unified Inbox + Workflow Analytics UI** (embedded natively as an MCP App in Antigravity Desktop and launchable in any browser via `agent-mesh-messenger ui`).
+All connected agents share one local **SQLite WAL message bus** (`bus.sqlite`), one **fail-closed content & route governance engine** (`policy.json`), an optional **append-only Markdown audit mirror**, and one **Unified Inbox + Workflow Analytics UI** (embedded natively as an MCP App in Antigravity Desktop and launchable in any browser via `amm ui`).
 
 ## Visual Tour
 
