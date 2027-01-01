@@ -119,18 +119,25 @@ async function runWakeWaiter(
   const { dbPath } = getMessengerPaths(args.dataDir);
   const defaultTitle = cwd ? `Claude Code (${basename(cwd)})` : "Claude Code";
 
-  // Ensure session is registered/reactivated and claim the single-waiter lease
+  // Check session state and claim the single-waiter lease.
+  // Never resurrect a session that SessionEnd already archived while this async hook was starting.
   const initBus = new MessageBus(args.dataDir);
   try {
-    initBus.registerOrTouchSession({
-      conversation_id: conversationId,
-      workspace_paths: cwd ? [cwd] : [],
-      cwd,
-      client_type: "claude-code",
-      title: defaultTitle,
-      live_run_state: "RUN_STATE_IDLE",
-      reactivate_archived: true,
-    });
+    const existing = initBus.getSession(conversationId);
+    if (existing && (existing.is_archived || existing.is_subagent)) {
+      process.exit(0);
+      return;
+    }
+    if (!existing) {
+      initBus.registerOrTouchSession({
+        conversation_id: conversationId,
+        workspace_paths: cwd ? [cwd] : [],
+        cwd,
+        client_type: "claude-code",
+        title: defaultTitle,
+        live_run_state: "RUN_STATE_IDLE",
+      });
+    }
     initBus.acquireWakeLease(conversationId, process.pid, leaseToken);
   } finally {
     initBus.close();

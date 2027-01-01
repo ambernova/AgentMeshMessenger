@@ -777,164 +777,160 @@ describe("Attention Indicators, Tier-1 Growls, Tray API & Claude/Codex Desktop U
       const uuid = "99999999-1111-4222-8333-444444444444";
       const convId = `claude-${uuid}`;
 
-      // 1. Start waiter #1
-      const waiter1 = spawn(
-        process.execPath,
-        [
-          claudeHook,
-          "--mode",
-          "wake-waiter",
-          "--event",
-          "Stop",
-          "--poll-ms",
-          "40",
-          "--heartbeat-ms",
-          "100",
-          "--initial-delay-ms",
-          "10",
-          "--data-dir",
-          home,
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      waiter1.stdin.end(
-        JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
-      );
+      const spawnWaiter = () =>
+        spawn(
+          process.execPath,
+          [
+            claudeHook,
+            "--mode",
+            "wake-waiter",
+            "--event",
+            "Stop",
+            "--poll-ms",
+            "40",
+            "--heartbeat-ms",
+            "100",
+            "--initial-delay-ms",
+            "10",
+            "--max-runtime-ms",
+            "15000",
+            "--data-dir",
+            home,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        );
 
-      // Wait for waiter #1 to acquire lease
-      const deadline = Date.now() + 3000;
-      let leaseActive = false;
-      while (Date.now() < deadline) {
-        const checkBus = new MessageBus(home);
-        leaseActive = checkBus.hasLiveWakeWaiter(convId);
-        checkBus.close();
-        if (leaseActive) break;
-        await new Promise((r) => setTimeout(r, 30));
+      const waitForLease = async (timeoutMs = 5000): Promise<boolean> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const checkBus = new MessageBus(home);
+          const ok = checkBus.hasLiveWakeWaiter(convId);
+          checkBus.close();
+          if (ok) return true;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        return false;
+      };
+
+      const children: Array<ReturnType<typeof spawn>> = [];
+      try {
+        // 1. Start waiter #1
+        const waiter1 = spawnWaiter();
+        children.push(waiter1);
+        waiter1.stdin.end(
+          JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
+        );
+        assert.equal(await waitForLease(), true, "waiter #1 must acquire live wake lease");
+
+        // 2. Start waiter #2 for the same session -> waiter #1 must be superseded and exit 0 silently
+        const w1Exit = new Promise<{ code: number | null; stderr: string }>((res) => {
+          let stderr = "";
+          waiter1.stderr.on("data", (d) => (stderr += String(d)));
+          waiter1.once("exit", (code) => res({ code, stderr }));
+        });
+        const waiter2 = spawnWaiter();
+        children.push(waiter2);
+        let w2Stderr = "";
+        waiter2.stderr.on("data", (d) => (w2Stderr += String(d)));
+        const w2Exit = new Promise<number | null>((res) => {
+          waiter2.once("exit", (code) => res(code));
+        });
+        waiter2.stdin.end(
+          JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
+        );
+
+        const w1Result = await w1Exit;
+        assert.equal(w1Result.code, 0, "superseded waiter #1 must exit 0 silently");
+        // Node 22 emits ExperimentalWarning for node:sqlite on stderr; verify no AgentMesh wake payload was printed
+        const w1FilteredStderr = w1Result.stderr
+          .split(/\r?\n/)
+          .filter(
+            (line) =>
+              line.trim().length > 0 &&
+              !line.includes("ExperimentalWarning") &&
+              !line.includes("--trace-warnings"),
+          )
+          .join("\n");
+        assert.equal(w1FilteredStderr, "");
+
+        // 3. Send NEEDS-OWNER (held) and explicitly passive messages -> MUST NOT wake waiter #2
+        const sendBus = new MessageBus(home);
+        sendBus.sendMessage({
+          conversation_id: "agy-sender-1",
+          to_project: "repo-b",
+          to_conversation_id: convId,
+          topic: "held-do-not-wake",
+          body: "Secret held payload",
+          status: "NEEDS-OWNER",
+        });
+        sendBus.sendMessage({
+          conversation_id: "agy-sender-1",
+          to_project: "repo-b",
+          to_conversation_id: convId,
+          topic: "passive-do-not-wake",
+          body: "Explicitly passive payload",
+          delivery_mode: "passive",
+        });
+        sendBus.close();
+        await new Promise((r) => setTimeout(r, 180));
+        assert.equal(waiter2.exitCode, null, "held/passive messages must never wake waiter");
+
+        // 4. Send normal deliverable message -> waiter #2 MUST exit 2 with safety-prefixed stderr!
+        const wakeBus = new MessageBus(home);
+        const wakeMsg = wakeBus.sendMessage({
+          conversation_id: "agy-sender-1",
+          to_project: "repo-b",
+          to_conversation_id: convId,
+          topic: "live-wake-payload",
+          body: "Please run verification suite.",
+          status: "OPEN",
+        });
+        wakeBus.close();
+
+        const w2Code = await w2Exit;
+        assert.equal(w2Code, 2, "waiter #2 must exit with code 2 to wake Claude");
+        assert.ok(w2Stderr.includes("NOT from the human user"));
+        assert.ok(w2Stderr.includes(wakeMsg.message.id));
+        assert.ok(w2Stderr.includes("Please run verification suite."));
+
+        const verifyBus = new MessageBus(home);
+        assert.equal(verifyBus.getDeliveryStatus(wakeMsg.message.id).delivery_state, "dispatched");
+        assert.equal(verifyBus.hasLiveWakeWaiter(convId), false);
+        verifyBus.close();
+
+        // 5. Start waiter #3, wait for lease acquisition, then send SessionEnd -> waiter #3 exits 0 cleanly
+        const waiter3 = spawnWaiter();
+        children.push(waiter3);
+        const w3Exit = new Promise<number | null>((res) => {
+          waiter3.once("exit", (code) => res(code));
+        });
+        waiter3.stdin.end(
+          JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
+        );
+        assert.equal(await waitForLease(), true, "waiter #3 must acquire live wake lease");
+
+        const endRes = spawnSync(
+          process.execPath,
+          [claudeHook, "--event", "SessionEnd", "--data-dir", home],
+          {
+            input: JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "SessionEnd" }),
+            encoding: "utf8",
+          },
+        );
+        assert.equal(endRes.status, 0);
+        const w3Code = await w3Exit;
+        assert.equal(w3Code, 0, "SessionEnd must terminate running waiter cleanly with exit 0");
+      } finally {
+        for (const c of children) {
+          if (c.exitCode === null) {
+            try {
+              c.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+          }
+        }
       }
-      assert.equal(leaseActive, true, "waiter #1 must acquire live wake lease");
-
-      // 2. Start waiter #2 for the same session -> waiter #1 must be superseded and exit 0 silently
-      const w1Exit = new Promise<{ code: number | null; stderr: string }>((res) => {
-        let stderr = "";
-        waiter1.stderr.on("data", (d) => (stderr += String(d)));
-        waiter1.once("exit", (code) => res({ code, stderr }));
-      });
-      const waiter2 = spawn(
-        process.execPath,
-        [
-          claudeHook,
-          "--mode",
-          "wake-waiter",
-          "--event",
-          "Stop",
-          "--poll-ms",
-          "40",
-          "--heartbeat-ms",
-          "100",
-          "--initial-delay-ms",
-          "10",
-          "--data-dir",
-          home,
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      let w2Stderr = "";
-      waiter2.stderr.on("data", (d) => (w2Stderr += String(d)));
-      const w2Exit = new Promise<number | null>((res) => {
-        waiter2.once("exit", (code) => res(code));
-      });
-      waiter2.stdin.end(
-        JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
-      );
-
-      const w1Result = await w1Exit;
-      assert.equal(w1Result.code, 0, "superseded waiter #1 must exit 0 silently");
-      assert.equal(w1Result.stderr, "");
-
-      // 3. Send NEEDS-OWNER (held) and explicitly passive messages -> MUST NOT wake waiter #2
-      const sendBus = new MessageBus(home);
-      sendBus.sendMessage({
-        conversation_id: "agy-sender-1",
-        to_project: "repo-b",
-        to_conversation_id: convId,
-        topic: "held-do-not-wake",
-        body: "Secret held payload",
-        status: "NEEDS-OWNER",
-      });
-      sendBus.sendMessage({
-        conversation_id: "agy-sender-1",
-        to_project: "repo-b",
-        to_conversation_id: convId,
-        topic: "passive-do-not-wake",
-        body: "Explicitly passive payload",
-        delivery_mode: "passive",
-      });
-      sendBus.close();
-      await new Promise((r) => setTimeout(r, 180));
-      assert.equal(waiter2.exitCode, null, "held/passive messages must never wake waiter");
-
-      // 4. Send normal deliverable message -> waiter #2 MUST exit 2 with safety-prefixed stderr!
-      const wakeBus = new MessageBus(home);
-      const wakeMsg = wakeBus.sendMessage({
-        conversation_id: "agy-sender-1",
-        to_project: "repo-b",
-        to_conversation_id: convId,
-        topic: "live-wake-payload",
-        body: "Please run verification suite.",
-        status: "OPEN",
-      });
-      wakeBus.close();
-
-      const w2Code = await w2Exit;
-      assert.equal(w2Code, 2, "waiter #2 must exit with code 2 to wake Claude");
-      assert.ok(w2Stderr.includes("NOT from the human user"));
-      assert.ok(w2Stderr.includes(wakeMsg.message.id));
-      assert.ok(w2Stderr.includes("Please run verification suite."));
-
-      const verifyBus = new MessageBus(home);
-      assert.equal(verifyBus.getDeliveryStatus(wakeMsg.message.id).delivery_state, "dispatched");
-      assert.equal(verifyBus.hasLiveWakeWaiter(convId), false);
-      verifyBus.close();
-
-      // 5. Start waiter #3 and send SessionEnd -> waiter #3 must exit 0 cleanly
-      const waiter3 = spawn(
-        process.execPath,
-        [
-          claudeHook,
-          "--mode",
-          "wake-waiter",
-          "--event",
-          "Stop",
-          "--poll-ms",
-          "40",
-          "--heartbeat-ms",
-          "100",
-          "--initial-delay-ms",
-          "10",
-          "--data-dir",
-          home,
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      const w3Exit = new Promise<number | null>((res) => {
-        waiter3.once("exit", (code) => res(code));
-      });
-      waiter3.stdin.end(
-        JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "Stop" }),
-      );
-      await new Promise((r) => setTimeout(r, 150));
-
-      const endRes = spawnSync(
-        process.execPath,
-        [claudeHook, "--event", "SessionEnd", "--data-dir", home],
-        {
-          input: JSON.stringify({ session_id: uuid, cwd: repoB, hook_event_name: "SessionEnd" }),
-          encoding: "utf8",
-        },
-      );
-      assert.equal(endRes.status, 0);
-      const w3Code = await w3Exit;
-      assert.equal(w3Code, 0, "SessionEnd must terminate running waiter cleanly with exit 0");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
