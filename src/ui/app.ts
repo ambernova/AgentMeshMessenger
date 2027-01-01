@@ -1637,7 +1637,8 @@ function renderApprovalsTab(): string {
       `
       : "";
 
-  const timelineCards = threadMessages
+  const timelineCards = [...threadMessages]
+    .reverse()
     .map((item) => {
       const m = item.message;
       const d = item.delivery;
