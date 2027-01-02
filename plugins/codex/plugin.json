@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "name": "agent-mesh-messenger",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "license": "MIT",
   "description": "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down agent MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
   "repository": "https://github.com/ambernova/AgentMeshMessenger",
