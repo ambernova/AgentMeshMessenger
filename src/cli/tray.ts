@@ -1,13 +1,14 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getMessengerPaths } from "../core/paths.js";
@@ -57,6 +58,64 @@ export function getTrayPaths(dataDir?: string): {
   };
 }
 
+function findTrayLogoPng(): string | null {
+  const cliDir = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(cliDir, "plugins/codex/assets/logo.png"),
+    resolve(cliDir, "../dist/plugins/codex/assets/logo.png"),
+    resolve(cliDir, "../assets/logo.png"),
+    resolve(cliDir, "../../plugins/codex/assets/logo.png"),
+    resolve(process.cwd(), "plugins/codex/assets/logo.png"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+function installTrayIcons(appBundleDir: string): boolean {
+  const logoPng = findTrayLogoPng();
+  if (!logoPng) return false;
+  const resourcesDir = join(appBundleDir, "Contents", "Resources");
+  mkdirSync(resourcesDir, { recursive: true });
+  cpSync(logoPng, join(resourcesDir, "amm-logo.png"), { force: true });
+
+  // Build multi-resolution AppIcon.icns so macOS Notification Center banners also show the AMM logo
+  const iconsetDir = join(tmpdir(), `agentmesh-tray-${process.pid}.iconset`);
+  try {
+    rmSync(iconsetDir, { recursive: true, force: true });
+    mkdirSync(iconsetDir, { recursive: true });
+    const sizes: Array<[number, string]> = [
+      [16, "icon_16x16.png"],
+      [32, "icon_16x16@2x.png"],
+      [32, "icon_32x32.png"],
+      [64, "icon_32x32@2x.png"],
+      [128, "icon_128x128.png"],
+      [256, "icon_128x128@2x.png"],
+      [256, "icon_256x256.png"],
+      [512, "icon_256x256@2x.png"],
+      [512, "icon_512x512.png"],
+    ];
+    for (const [px, name] of sizes) {
+      execFileSync(
+        "sips",
+        ["-z", String(px), String(px), logoPng, "--out", join(iconsetDir, name)],
+        { stdio: "pipe" },
+      );
+    }
+    execFileSync(
+      "iconutil",
+      ["-c", "icns", iconsetDir, "-o", join(resourcesDir, "AppIcon.icns")],
+      { stdio: "pipe" },
+    );
+  } catch {
+    // Non-fatal: menu bar still loads amm-logo.png cleanly
+  } finally {
+    rmSync(iconsetDir, { recursive: true, force: true });
+  }
+  return true;
+}
+
 function buildInfoPlist(): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -67,9 +126,11 @@ function buildInfoPlist(): string {
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleName</key>
-  <string>AgentMesh Tray</string>
+  <string>AgentMeshMessenger</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentMesh Tray</string>
+  <string>AgentMeshMessenger</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -150,6 +211,7 @@ export function installMacosTray(options: {
   const paths = getTrayPaths(options.dataDir);
   mkdirSync(dirname(paths.binaryPath), { recursive: true });
   writeFileSync(paths.infoPlistPath, buildInfoPlist(), "utf8");
+  installTrayIcons(paths.appBundleDir);
 
   // Stop any running instance before replacing the binary
   stopMacosTray();

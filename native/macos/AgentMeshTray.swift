@@ -53,6 +53,7 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
     private var currentStatus: TrayStatusResponse?
     private var seenHeldIds = Set<String>()
     private var seededSeen = false
+    private var baseLogoImage: NSImage?
     private let homeDir: String
 
     override init() {
@@ -71,6 +72,10 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let logoPath = Bundle.main.path(forResource: "amm-logo", ofType: "png"),
+           let img = NSImage(contentsOfFile: logoPath) {
+            baseLogoImage = img
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusBarTitle(connected: false, heldCount: 0, unreadCount: 0)
         rebuildMenu()
@@ -313,10 +318,94 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         }
     }
 
+    private func buildFallbackVectorLogo(in rect: NSRect) {
+        let bgPath = NSBezierPath(roundedRect: rect.insetBy(dx: 1.0, dy: 1.0), xRadius: 4.0, yRadius: 4.0)
+        NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.21, alpha: 1.0).setFill()
+        bgPath.fill()
+
+        let strokeGrad = NSGradient(
+            starting: NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0),
+            ending: NSColor(calibratedRed: 0.66, green: 0.33, blue: 0.97, alpha: 1.0)
+        )
+        NSGraphicsContext.saveGraphicsState()
+        bgPath.lineWidth = 1.25
+        NSColor(calibratedRed: 0.39, green: 0.40, blue: 0.95, alpha: 1.0).setStroke()
+        bgPath.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+        _ = strokeGrad
+
+        // Left node
+        let leftNode = NSBezierPath(roundedRect: NSRect(x: 3.0, y: 5.5, width: 3.6, height: 7.0), xRadius: 1.3, yRadius: 1.3)
+        NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0).setStroke()
+        leftNode.lineWidth = 1.1
+        leftNode.stroke()
+
+        // Right node
+        let rightNode = NSBezierPath(roundedRect: NSRect(x: 11.4, y: 5.5, width: 3.6, height: 7.0), xRadius: 1.3, yRadius: 1.3)
+        NSColor(calibratedRed: 0.66, green: 0.33, blue: 0.97, alpha: 1.0).setStroke()
+        rightNode.lineWidth = 1.1
+        rightNode.stroke()
+
+        // Bidirectional arrows
+        let arrows = NSBezierPath()
+        arrows.lineWidth = 1.1
+        arrows.lineCapStyle = .round
+        arrows.move(to: NSPoint(x: 7.2, y: 10.6))
+        arrows.line(to: NSPoint(x: 10.8, y: 10.6))
+        arrows.move(to: NSPoint(x: 10.8, y: 7.4))
+        arrows.line(to: NSPoint(x: 7.2, y: 7.4))
+        NSColor(calibratedRed: 0.51, green: 0.55, blue: 0.97, alpha: 1.0).setStroke()
+        arrows.stroke()
+    }
+
+    private func buildMenuBarIcon(connected: Bool, heldCount: Int, unreadCount: Int) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { rect in
+            NSGraphicsContext.current?.imageInterpolation = .high
+            let alpha: CGFloat = connected ? 1.0 : 0.45
+            if let logo = self.baseLogoImage {
+                logo.draw(
+                    in: rect.insetBy(dx: 0.5, dy: 0.5),
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: alpha
+                )
+            } else {
+                self.buildFallbackVectorLogo(in: rect)
+            }
+
+            // Crisp live corner indicator dot when approvals or unread items need attention
+            if connected && (heldCount > 0 || unreadCount > 0) {
+                let dotSize: CGFloat = heldCount > 0 ? 6.5 : 5.5
+                let dotRect = NSRect(
+                    x: rect.maxX - dotSize - 0.5,
+                    y: rect.maxY - dotSize - 0.5,
+                    width: dotSize,
+                    height: dotSize
+                )
+                let haloRect = dotRect.insetBy(dx: -1.0, dy: -1.0)
+                NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.92).setFill()
+                NSBezierPath(ovalIn: haloRect).fill()
+
+                let dotColor: NSColor = heldCount > 0
+                    ? NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.05, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+                dotColor.setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+
     private func updateStatusBarTitle(connected: Bool, heldCount: Int, unreadCount: Int) {
         guard let button = statusItem.button else { return }
-        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
-        let attr = NSMutableAttributedString(string: "AM", attributes: [.font: font])
+        button.image = buildMenuBarIcon(connected: connected, heldCount: heldCount, unreadCount: unreadCount)
+        button.imagePosition = .imageLeft
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        let attr = NSMutableAttributedString()
 
         if !connected {
             attr.append(NSAttributedString(
@@ -326,14 +415,14 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
             button.toolTip = "AgentMeshMessenger — Push Router offline"
         } else if heldCount > 0 {
             attr.append(NSAttributedString(
-                string: " ● \(heldCount)",
+                string: " \(heldCount)",
                 attributes: [.font: font, .foregroundColor: NSColor.systemOrange]
             ))
             button.toolTip = "AgentMeshMessenger — \(heldCount) approval(s) waiting"
         } else if unreadCount > 0 {
             attr.append(NSAttributedString(
-                string: " · \(unreadCount)",
-                attributes: [.font: font, .foregroundColor: NSColor.systemBlue]
+                string: " \(unreadCount)",
+                attributes: [.font: font, .foregroundColor: NSColor(calibratedRed: 0.35, green: 0.78, blue: 1.0, alpha: 1.0)]
             ))
             button.toolTip = "AgentMeshMessenger — \(unreadCount) unread message(s)"
         } else {
@@ -435,7 +524,7 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
             offline.isEnabled = false
             menu.addItem(offline)
 
-            let hint = NSMenuItem(title: "Restart Push Router or run: agent-mesh-messenger ui", action: nil, keyEquivalent: "")
+            let hint = NSMenuItem(title: "Restart Push Router or run: amm ui", action: nil, keyEquivalent: "")
             hint.isEnabled = false
             menu.addItem(hint)
         }

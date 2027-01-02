@@ -931,7 +931,7 @@ async function main(): Promise<void> {
           }
           console.log(
             res.started
-              ? "AgentMesh Tray started — look for `AM` in your macOS menu bar."
+              ? "AgentMesh Tray started — look for the AgentMeshMessenger icon in your macOS menu bar."
               : "Run `agent-mesh-messenger tray start` to launch it.",
           );
         }
@@ -943,7 +943,7 @@ async function main(): Promise<void> {
         console.log(
           asJson
             ? JSON.stringify(status, null, 2)
-            : "AgentMesh Tray started — look for `AM` in your macOS menu bar.",
+            : "AgentMesh Tray started — look for the AgentMeshMessenger icon in your macOS menu bar.",
         );
         return;
       }
