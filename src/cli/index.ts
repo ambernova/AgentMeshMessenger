@@ -1173,10 +1173,14 @@ async function main(): Promise<void> {
         case "approve": {
           const msgId = positionals[0];
           if (!msgId) {
-            throw new BusError("INVALID_INPUT", "Usage: agy-messenger approve <MSG-ID> [--by <name>]");
+            throw new BusError("INVALID_INPUT", "Usage: amm approve <MSG-ID> [--by <name>] [--extend <N>]");
           }
           const approvedBy = getStringFlag(flags, "by") ?? "owner-cli";
-          const result = bus.approveOwnerGate(msgId, approvedBy);
+          const extendRaw = getStringFlag(flags, "extend");
+          const extendMaxHops = extendRaw ? Number(extendRaw) : undefined;
+          const result = bus.approveOwnerGate(msgId, approvedBy, {
+            extend_max_hops: extendMaxHops,
+          });
           if (asJson) {
             console.log(JSON.stringify(result, null, 2));
           } else {
@@ -1184,7 +1188,7 @@ async function main(): Promise<void> {
               `Approved ${result.message.id} (${result.message.from_project} -> ${result.message.to_project}).`,
             );
             console.log(
-              `  Delivery state: ${result.delivery.state} | Thread ${result.thread.thread_id} hop_count reset to ${result.thread.hop_count}`,
+              `  Delivery state: ${result.delivery.state} | Thread ${result.thread.thread_id} hop_count reset to ${result.thread.hop_count}/${result.thread.max_hops}`,
             );
           }
           break;

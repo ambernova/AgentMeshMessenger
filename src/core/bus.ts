@@ -10,6 +10,7 @@ import {
   resolveEffectiveDeliveryMode,
   resolveExternalPushMode,
   resolveProjectAlias,
+  resolveProjectMaxHops,
 } from "./config.js";
 import { hasMessagesFts, openBusDatabase, withImmediateTransaction } from "./db.js";
 import { writeAppendOnlyMarkdown } from "./mirror.js";
@@ -110,6 +111,8 @@ export interface SendMessageInput {
   to_role?: string;
   delivery_mode?: DeliveryMode;
   notify_on_ack?: boolean;
+  /** Optional deterministic ISO timestamp (internal/testing clock override; never exposed via MCP). */
+  now_iso?: string;
 }
 
 export interface SendMessageResult {
@@ -1432,7 +1435,10 @@ export class MessageBus {
       toProject,
       config,
     );
-    const now = new Date().toISOString();
+    const now =
+      input.now_iso && !Number.isNaN(Date.parse(input.now_iso))
+        ? new Date(Date.parse(input.now_iso)).toISOString()
+        : new Date().toISOString();
 
     // 2. Persist thread + immutable message + delivery atomically
     const persisted = withImmediateTransaction(this.db, () => {
@@ -1458,15 +1464,50 @@ export class MessageBus {
       }
 
       let hopCount = 0;
-      let maxHops = config.max_hops;
+      let maxHops = resolveProjectMaxHops(toProject, fromProject, config);
+      let isExistingThread = false;
 
       if (threadId) {
         const existingThread = this.db
           .prepare("SELECT * FROM threads WHERE thread_id = ?")
           .get(threadId) as ThreadRecord | undefined;
         if (existingThread) {
-          hopCount = existingThread.hop_count + 1;
+          isExistingThread = true;
           maxHops = existingThread.max_hops;
+          if (config.hop_window_minutes > 0) {
+            const windowCutoffIso = new Date(
+              Date.parse(now) - config.hop_window_minutes * 60_000,
+            ).toISOString();
+            const resetRow = this.db
+              .prepare(
+                `SELECT MAX(ts) AS last_reset FROM (
+                   SELECT MAX(d.approved_at) AS ts
+                   FROM deliveries d
+                   JOIN messages m ON m.id = d.message_id
+                   WHERE m.thread_id = ? AND d.approved_at IS NOT NULL
+                   UNION ALL
+                   SELECT MAX(created_at) AS ts
+                   FROM messages
+                   WHERE thread_id = ? AND from_project = 'owner'
+                 )`,
+              )
+              .get(threadId, threadId) as { last_reset: string | null } | undefined;
+            const lastResetAt = resetRow?.last_reset ?? null;
+            const recentRow = this.db
+              .prepare(
+                `SELECT COUNT(*) AS c
+                 FROM messages
+                 WHERE thread_id = ?
+                   AND from_project != 'owner'
+                   AND topic NOT LIKE 'ack:%'
+                   AND created_at >= ?
+                   AND (? IS NULL OR created_at > ?)`,
+              )
+              .get(threadId, windowCutoffIso, lastResetAt, lastResetAt) as { c: number };
+            hopCount = Math.min(existingThread.hop_count + 1, recentRow.c + 1);
+          } else {
+            hopCount = existingThread.hop_count + 1;
+          }
           this.db
             .prepare(
               "UPDATE threads SET hop_count = ?, archived_at = NULL, updated_at = ? WHERE thread_id = ?",
@@ -1567,7 +1608,7 @@ export class MessageBus {
       // replying session (strictly guarded to messages <= ref_id or already injected into
       // this session so brand-new concurrent messages are never swallowed, and never touching held_owner).
       const implicitlyAckedIds: string[] = [];
-      if (hopCount > 0) {
+      if (isExistingThread) {
         const senderEquivIds = this.getCodexEquivalentIds(
           senderConversationId,
           senderSession.client_type,
@@ -2773,10 +2814,25 @@ export class MessageBus {
 
   /**
    * OWNER-ONLY: Releases a held_owner delivery back to pending and resets thread hop_count to 0.
+   * Optionally extends the thread's max_hops cap (e.g. +20) for trusted long-running threads.
    * Never expose this to model-visible MCP tools.
    */
-  approveOwnerGate(msgId: string, approvedBy = "owner-cli"): ApproveOwnerGateResult {
+  approveOwnerGate(
+    msgId: string,
+    approvedBy = "owner-cli",
+    options?: { extend_max_hops?: number },
+  ): ApproveOwnerGateResult {
     const now = new Date().toISOString();
+    const extendBy = options?.extend_max_hops ?? 0;
+    if (
+      extendBy !== 0 &&
+      (!Number.isInteger(extendBy) || extendBy < 1 || extendBy > 200)
+    ) {
+      throw new BusError(
+        "INVALID_INPUT",
+        "extend_max_hops must be an integer between 1 and 200.",
+      );
+    }
     const result = withImmediateTransaction(this.db, () => {
       const joined = this.db
         .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
@@ -2799,10 +2855,18 @@ export class MessageBus {
         )
         .run(now, approvedBy, now, msgId);
 
-      // Reset thread hop_count to 0 upon human approval
-      this.db
-        .prepare("UPDATE threads SET hop_count = 0, updated_at = ? WHERE thread_id = ?")
-        .run(now, joined.m_thread_id);
+      // Reset thread hop_count to 0 upon human approval, and optionally raise max_hops
+      if (extendBy > 0) {
+        this.db
+          .prepare(
+            "UPDATE threads SET hop_count = 0, max_hops = MIN(200, max_hops + ?), updated_at = ? WHERE thread_id = ?",
+          )
+          .run(extendBy, now, joined.m_thread_id);
+      } else {
+        this.db
+          .prepare("UPDATE threads SET hop_count = 0, updated_at = ? WHERE thread_id = ?")
+          .run(now, joined.m_thread_id);
+      }
 
       const updatedJoined = this.db
         .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
@@ -2823,9 +2887,44 @@ export class MessageBus {
       message_id: msgId,
       thread_id: result.thread.thread_id,
       approved_by: approvedBy,
+      ...(extendBy > 0 ? { extend_max_hops: extendBy, new_max_hops: result.thread.max_hops } : {}),
     });
 
     return result;
+  }
+
+  /**
+   * OWNER-ONLY: Update a specific thread's max_hops cap (1..200) without changing the global default.
+   */
+  setThreadMaxHops(
+    threadId: string,
+    maxHops: number,
+    actor = "owner-ui",
+  ): ThreadRecord {
+    if (!Number.isInteger(maxHops) || maxHops < 1 || maxHops > 200) {
+      throw new BusError("INVALID_INPUT", "max_hops must be an integer between 1 and 200.");
+    }
+    const now = new Date().toISOString();
+    const updated = withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as ThreadRecord | undefined;
+      if (!existing) {
+        throw new BusError("THREAD_NOT_FOUND", `Thread '${threadId}' not found.`);
+      }
+      this.db
+        .prepare("UPDATE threads SET max_hops = ?, updated_at = ? WHERE thread_id = ?")
+        .run(maxHops, now, threadId);
+      return this.db
+        .prepare("SELECT * FROM threads WHERE thread_id = ?")
+        .get(threadId) as unknown as ThreadRecord;
+    });
+    this.audit.log("thread_max_hops_updated", {
+      thread_id: threadId,
+      max_hops: maxHops,
+      actor,
+    });
+    return updated;
   }
 
   exportMarkdown(input: ExportMarkdownInput): ExportMarkdownResult {
@@ -3745,6 +3844,79 @@ export class MessageBus {
     return cfg;
   }
 
+  /**
+   * OWNER-ONLY: Set or clear a per-project max_hops override (1..200, or null to inherit global).
+   * Optionally updates active (non-archived) threads created by or targeting that project.
+   */
+  setProjectMaxHops(
+    projectAlias: string,
+    maxHops: number | null,
+    applyToActiveThreads = false,
+  ): { config: AppConfig; updated_active_threads: number } {
+    const alias = projectAlias.trim();
+    if (!alias) {
+      throw new BusError("INVALID_INPUT", "project_alias is required.");
+    }
+    if (
+      maxHops !== null &&
+      (!Number.isInteger(maxHops) || maxHops < 1 || maxHops > 200)
+    ) {
+      throw new BusError(
+        "INVALID_INPUT",
+        "max_hops must be an integer between 1 and 200, or null to inherit.",
+      );
+    }
+    const cfg = this.getConfig();
+    if (!cfg.projects[alias]) {
+      if (maxHops !== null) {
+        cfg.projects[alias] = {
+          paths: [],
+          max_hops: maxHops,
+          allow_push: true,
+          allow_spawn_conversation: false,
+        };
+      }
+    } else if (maxHops === null) {
+      delete cfg.projects[alias]!.max_hops;
+    } else {
+      cfg.projects[alias]!.max_hops = maxHops;
+    }
+    writeFileSync(this.paths.configPath, `${JSON.stringify(cfg, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    let updatedActiveThreads = 0;
+    if (applyToActiveThreads) {
+      const effectiveCap = maxHops ?? cfg.max_hops;
+      const res = withImmediateTransaction(this.db, () =>
+        this.db
+          .prepare(
+            `UPDATE threads
+             SET max_hops = ?
+             WHERE archived_at IS NULL
+               AND (
+                 created_by_project = ?
+                 OR EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.thread_id = threads.thread_id
+                     AND (m.from_project = ? OR m.to_project = ?)
+                 )
+               )`,
+          )
+          .run(effectiveCap, alias, alias, alias),
+      );
+      updatedActiveThreads = Number(res.changes ?? 0);
+    }
+
+    this.audit.log("project_max_hops_updated", {
+      project_alias: alias,
+      max_hops: maxHops ?? "inherit",
+      updated_active_threads: updatedActiveThreads,
+    });
+    return { config: cfg, updated_active_threads: updatedActiveThreads };
+  }
+
   updateRouterNotificationConfig(patch: {
     external_push_mode?: ExternalPushMode;
     notify_on_held?: boolean;
@@ -3791,6 +3963,7 @@ export class MessageBus {
   updateBusConfig(patch: {
     default_delivery_mode?: EffectiveDeliveryMode;
     max_hops?: number;
+    hop_window_minutes?: number;
     apply_max_hops_to_active_threads?: boolean;
     inline_body_limit_bytes?: number;
     inline_batch_limit_bytes?: number;
@@ -3819,10 +3992,23 @@ export class MessageBus {
       cfg.default_delivery_mode = patch.default_delivery_mode;
     }
     if (patch.max_hops !== undefined) {
-      if (!Number.isInteger(patch.max_hops) || patch.max_hops < 1 || patch.max_hops > 100) {
-        throw new BusError("INVALID_INPUT", "max_hops must be an integer between 1 and 100.");
+      if (!Number.isInteger(patch.max_hops) || patch.max_hops < 1 || patch.max_hops > 200) {
+        throw new BusError("INVALID_INPUT", "max_hops must be an integer between 1 and 200.");
       }
       cfg.max_hops = patch.max_hops;
+    }
+    if (patch.hop_window_minutes !== undefined) {
+      if (
+        !Number.isInteger(patch.hop_window_minutes) ||
+        patch.hop_window_minutes < 0 ||
+        patch.hop_window_minutes > 1440
+      ) {
+        throw new BusError(
+          "INVALID_INPUT",
+          "hop_window_minutes must be an integer between 0 and 1440.",
+        );
+      }
+      cfg.hop_window_minutes = patch.hop_window_minutes;
     }
     if (patch.inline_body_limit_bytes !== undefined) {
       if (

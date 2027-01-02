@@ -156,9 +156,9 @@ flowchart LR
 
 ## Security & Governance Guardrails
 
-- **Locked-Down `--agent-only` Mode:** Automatically enforced for `--client claude-code|codex|cursor|mcp`. Strictly omits all 20 `app_*` owner tools so hosts without SEP-1865 `visibility: ["app"]` filtering can never invoke owner approval, route policy, or retention tools.
+- **Locked-Down `--agent-only` Mode:** Automatically enforced for `--client claude-code|codex|cursor|mcp`. Strictly omits all 21 `app_*` owner tools so hosts without SEP-1865 `visibility: ["app"]` filtering can never invoke owner approval, route policy, or retention tools.
 - **Server-Side Anti-Spoofing & Recipient-Scoped Acks:** Claude Code binds directly to `claude-${CLAUDE_CODE_SESSION_ID}` (falling back strictly to an isolated synthetic ID with per-delivery `ack_token` receipts — never guessing across sessions by folder) and rejects impersonation (`SENDER_SPOOF_BLOCKED`) or unauthorized acknowledgments (`unauthorized_ids`).
-- **Human-in-the-Loop Gates:** Messages with `status: "NEEDS-OWNER"`, threads reaching `max_hops`, and routes matched by `route_policies: ask` are held before delivery and redacted from target agents until approved by the human owner.
+- **Human-in-the-Loop Gates & Smart Loop Protection:** Messages with `status: "NEEDS-OWNER"`, rapid bursts reaching `max_hops` within `hop_window_minutes` (with per-project overrides and one-click `Approve & +20 Hops` per-thread extension), and routes matched by `route_policies: ask` are held before delivery and redacted from target agents until approved by the human owner.
 - **Fail-Closed Content Policy (`policy.json`):** Blocks secrets, disallowed literals, sensitive path prefixes, oversized bodies, and `deny` routes prior to persistence or mirroring.
 - **Immutable Audit Trail:** SQLite triggers block `UPDATE` on `messages` and restrict `DELETE` exclusively to guarded owner retention purges (with optional pre-purge Markdown archival).
 - **Loopback-Only Web UI:** `amm ui` binds strictly to `127.0.0.1` with a per-session 32-byte CSRF token, strict `Origin` checks, and `X-Frame-Options: DENY`.

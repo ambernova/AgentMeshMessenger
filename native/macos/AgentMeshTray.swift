@@ -490,6 +490,17 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                     approve.representedObject = item.id
                     sub.addItem(approve)
 
+                    if item.hold_reason == "MAX_HOPS_EXCEEDED" {
+                        let approveExtend = NSMenuItem(
+                            title: "Approve & +20 Hops",
+                            action: #selector(approveExtendAction(_:)),
+                            keyEquivalent: ""
+                        )
+                        approveExtend.target = self
+                        approveExtend.representedObject = item.id
+                        sub.addItem(approveExtend)
+                    }
+
                     let dismiss = NSMenuItem(
                         title: "Dismiss Held Message",
                         action: #selector(dismissAction(_:)),
@@ -552,6 +563,16 @@ final class AgentMeshTrayApp: NSObject, NSApplicationDelegate, UNUserNotificatio
     @objc private func approveAction(_ sender: NSMenuItem) {
         guard let msgId = sender.representedObject as? String else { return }
         callOwnerTool(name: "app_approve_owner_gate", arguments: ["message_id": msgId]) { [weak self] in
+            self?.pollOnce()
+        }
+    }
+
+    @objc private func approveExtendAction(_ sender: NSMenuItem) {
+        guard let msgId = sender.representedObject as? String else { return }
+        callOwnerTool(
+            name: "app_approve_owner_gate",
+            arguments: ["message_id": msgId, "extend_max_hops": 20]
+        ) { [weak self] in
             self?.pollOnce()
         }
     }

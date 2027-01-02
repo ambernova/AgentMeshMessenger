@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { BusError, MessageBus } from "../src/core/bus.js";
 import { resolveEffectiveDeliveryMode, resolveProjectAlias } from "../src/core/config.js";
+import { executeAppTool } from "../src/mcp/app-dispatch.js";
 
 describe("Core MessageBus, routing, immutability, governance & mirror", () => {
   let tempHome: string;
@@ -389,5 +390,185 @@ describe("Core MessageBus, routing, immutability, governance & mirror", () => {
       .listThreadSummaries(200)
       .find((t) => t.thread_id === req2.message.thread_id);
     assert.equal(closedThreadSummary?.latest_status, "CLOSED");
+  });
+
+  it("supports sliding hop burst window, quiet-gap decay, per-thread +20 extend, and per-project max_hops overrides", async () => {
+    bus.registerOrTouchSession({
+      conversation_id: "conv-a1",
+      workspace_paths: ["/workspaces/suite/repo-a"],
+    });
+    bus.registerOrTouchSession({
+      conversation_id: "conv-b1",
+      workspace_paths: ["/workspaces/suite/repo-b"],
+    });
+    bus.registerOrTouchSession({
+      conversation_id: "conv-c1",
+      workspace_paths: ["/workspaces/suite/repo-c"],
+    });
+
+    // 1. Sliding burst window (default hop_window_minutes = 10, max_hops = 4):
+    // Send 4 messages at T0..T0+3s, then simulate a 15-minute quiet gap before the next reply
+    const t0 = Date.now() - 20 * 60_000;
+    const at = (offsetSec: number) => new Date(t0 + offsetSec * 1000).toISOString();
+
+    const m0 = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      topic: "sliding-window-test",
+      body: "Initial",
+      now_iso: at(0),
+    });
+    const m1 = bus.sendMessage({
+      conversation_id: "conv-b1",
+      to_project: "repo-a",
+      ref_id: m0.message.id,
+      topic: "sliding-window-test",
+      body: "Hop 1",
+      now_iso: at(1),
+    });
+    const m2 = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      ref_id: m1.message.id,
+      topic: "sliding-window-test",
+      body: "Hop 2",
+      now_iso: at(2),
+    });
+    const m3 = bus.sendMessage({
+      conversation_id: "conv-b1",
+      to_project: "repo-a",
+      ref_id: m2.message.id,
+      topic: "sliding-window-test",
+      body: "Hop 3",
+      now_iso: at(3),
+    });
+    assert.equal(m3.message.hop_count, 3);
+    assert.equal(m3.delivery.state, "pending");
+
+    // Next reply 15 minutes later (outside hop_window_minutes = 10) decays back to hop 1 (NOT held!)
+    // AND still implicitly acks m3
+    const m4AfterGap = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      ref_id: m3.message.id,
+      topic: "sliding-window-test",
+      body: "Resuming after 15m of real coding",
+      now_iso: at(15 * 60 + 5),
+    });
+    assert.equal(m4AfterGap.message.hop_count, 1);
+    assert.equal(m4AfterGap.delivery.state, "pending");
+    assert.equal(bus.getDeliveryStatus(m3.message.id).delivery_state, "acked");
+
+    // Now fire a rapid burst inside the window -> trips MAX_HOPS_EXCEEDED on hop 4
+    const b2 = bus.sendMessage({
+      conversation_id: "conv-b1",
+      to_project: "repo-a",
+      ref_id: m4AfterGap.message.id,
+      topic: "sliding-window-test",
+      body: "Burst 2",
+      now_iso: at(15 * 60 + 10),
+    });
+    const b3 = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      ref_id: b2.message.id,
+      topic: "sliding-window-test",
+      body: "Burst 3",
+      now_iso: at(15 * 60 + 15),
+    });
+    const b4Held = bus.sendMessage({
+      conversation_id: "conv-b1",
+      to_project: "repo-a",
+      ref_id: b3.message.id,
+      topic: "sliding-window-test",
+      body: "Burst 4 -> held",
+      now_iso: at(15 * 60 + 20),
+    });
+    assert.equal(b4Held.message.hop_count, 4);
+    assert.equal(b4Held.delivery.state, "held_owner");
+    assert.equal(b4Held.delivery.hold_reason, "MAX_HOPS_EXCEEDED");
+
+    // 2. Approve & +20 Hops via app_approve_owner_gate raises thread max_hops from 4 -> 24 and resets hop_count
+    const approved = (await executeAppTool(tempHome, "app_approve_owner_gate", {
+      message_id: b4Held.message.id,
+      extend_max_hops: 20,
+    })) as { thread: { hop_count: number; max_hops: number }; delivery: { state: string } };
+    assert.equal(approved.delivery.state, "pending");
+    assert.equal(approved.thread.hop_count, 0);
+    assert.equal(approved.thread.max_hops, 24);
+
+    // Direct per-thread cap update via app_set_thread_max_hops leaves global max_hops (4) untouched
+    const threadRaised = (await executeAppTool(tempHome, "app_set_thread_max_hops", {
+      thread_id: m0.message.thread_id,
+      max_hops: 35,
+    })) as { thread: { max_hops: number } };
+    assert.equal(threadRaised.thread.max_hops, 35);
+    assert.equal(bus.getConfig().max_hops, 4);
+
+    // 3. Per-project max_hops override (repo-b = 25) applies to new & active threads involving repo-b,
+    // while leaving unrelated projects (repo-a <-> repo-c) at global default (4)
+    const projRes = (await executeAppTool(tempHome, "app_set_external_push_config", {
+      project_alias: "repo-b",
+      max_hops: 25,
+      apply_max_hops_to_active_threads: true,
+    })) as { projects: Record<string, { max_hops?: number }>; updated_active_threads: number };
+    assert.equal(projRes.projects["repo-b"]?.max_hops, 25);
+    assert.ok(projRes.updated_active_threads >= 1);
+
+    const newRepoBThread = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-b",
+      topic: "repo-b-override",
+      body: "Should inherit repo-b max_hops = 25",
+    });
+    assert.equal(bus.getThread(newRepoBThread.message.thread_id)?.max_hops, 25);
+
+    const unrelatedThread = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-c",
+      topic: "global-default-thread",
+      body: "Should inherit global max_hops = 4",
+    });
+    assert.equal(bus.getThread(unrelatedThread.message.thread_id)?.max_hops, 4);
+
+    // 4. Setting hop_window_minutes = 0 restores classic total counter (no quiet-gap decay)
+    await executeAppTool(tempHome, "app_update_bus_config", {
+      hop_window_minutes: 0,
+    });
+    assert.equal(bus.getConfig().hop_window_minutes, 0);
+    const c1 = bus.sendMessage({
+      conversation_id: "conv-c1",
+      to_project: "repo-a",
+      ref_id: unrelatedThread.message.id,
+      topic: "global-default-thread",
+      body: "c1",
+      now_iso: at(0),
+    });
+    const c2 = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-c",
+      ref_id: c1.message.id,
+      topic: "global-default-thread",
+      body: "c2",
+      now_iso: at(1),
+    });
+    const c3 = bus.sendMessage({
+      conversation_id: "conv-c1",
+      to_project: "repo-a",
+      ref_id: c2.message.id,
+      topic: "global-default-thread",
+      body: "c3",
+      now_iso: at(2),
+    });
+    const c4Held = bus.sendMessage({
+      conversation_id: "conv-a1",
+      to_project: "repo-c",
+      ref_id: c3.message.id,
+      topic: "global-default-thread",
+      body: "c4 -> held even after gap when hop_window_minutes=0",
+      now_iso: at(19 * 60),
+    });
+    assert.equal(c4Held.delivery.state, "held_owner");
+    assert.equal(c4Held.delivery.hold_reason, "MAX_HOPS_EXCEEDED");
   });
 });

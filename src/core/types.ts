@@ -40,6 +40,8 @@ export interface ProjectConfig {
   paths: string[];
   delivery_mode?: EffectiveDeliveryMode;
   external_push_mode?: ExternalPushMode;
+  /** Optional per-project max_hops override for threads involving this project (1..200). */
+  max_hops?: number;
   allow_push?: boolean;
   allow_spawn_conversation?: boolean;
   project_id?: string;
@@ -98,6 +100,8 @@ export interface RetentionConfig {
 export interface AppConfig {
   default_delivery_mode: EffectiveDeliveryMode;
   max_hops: number;
+  /** Sliding burst window in minutes for loop detection (0 = classic total counter without time decay). */
+  hop_window_minutes: number;
   inline_body_limit_bytes: number;
   inline_batch_limit_bytes: number;
   projects: Record<string, ProjectConfig>;

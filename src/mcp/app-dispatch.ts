@@ -39,6 +39,7 @@ const APP_TOOL_SCHEMAS = {
   }),
   app_approve_owner_gate: z.object({
     message_id: z.string().min(1),
+    extend_max_hops: z.number().int().min(1).max(200).optional(),
   }),
   app_dismiss_held: z.object({
     message_id: z.string().min(1),
@@ -85,6 +86,10 @@ const APP_TOOL_SCHEMAS = {
   app_mark_thread_read: z.object({
     thread_id: z.string().min(1),
   }),
+  app_set_thread_max_hops: z.object({
+    thread_id: z.string().min(1),
+    max_hops: z.number().int().min(1).max(200),
+  }),
   app_close_thread_silently: z.object({
     thread_id: z.string().min(1),
     note: z.string().max(500).optional(),
@@ -129,6 +134,8 @@ const APP_TOOL_SCHEMAS = {
   app_set_external_push_config: z.object({
     project_alias: z.string().min(1).optional(),
     external_push_mode: z.enum([...EXTERNAL_PUSH_MODES, "inherit"]).optional(),
+    max_hops: z.number().int().min(1).max(200).nullable().optional(),
+    apply_max_hops_to_active_threads: z.boolean().optional(),
     notify_on_held: z.boolean().optional(),
     notify_on_external_wake: z.boolean().optional(),
     notify_sound: z.boolean().optional(),
@@ -139,7 +146,8 @@ const APP_TOOL_SCHEMAS = {
   }),
   app_update_bus_config: z.object({
     default_delivery_mode: z.enum(["passive", "push"]).optional(),
-    max_hops: z.number().int().min(1).max(100).optional(),
+    max_hops: z.number().int().min(1).max(200).optional(),
+    hop_window_minutes: z.number().int().min(0).max(1440).optional(),
     apply_max_hops_to_active_threads: z.boolean().optional(),
     inline_body_limit_bytes: z.number().int().min(256).max(1_048_576).optional(),
     inline_batch_limit_bytes: z.number().int().min(512).max(2_097_152).optional(),
@@ -218,6 +226,7 @@ export async function executeAppTool(
             default_role: proj.default_role ?? null,
             delivery_mode: proj.delivery_mode ?? cfg.default_delivery_mode,
             external_push_mode: proj.external_push_mode ?? null,
+            max_hops: proj.max_hops ?? null,
             allow_push: proj.allow_push !== false,
             allow_spawn_conversation: Boolean(proj.allow_spawn_conversation),
           }))
@@ -231,6 +240,7 @@ export async function executeAppTool(
           bus_config: {
             default_delivery_mode: cfg.default_delivery_mode,
             max_hops: cfg.max_hops,
+            hop_window_minutes: cfg.hop_window_minutes,
             inline_body_limit_bytes: cfg.inline_body_limit_bytes,
             inline_batch_limit_bytes: cfg.inline_batch_limit_bytes,
           },
@@ -281,7 +291,11 @@ export async function executeAppTool(
 
     case "app_approve_owner_gate": {
       const args = APP_TOOL_SCHEMAS.app_approve_owner_gate.parse(parsedObj);
-      return withBus((bus) => bus.approveOwnerGate(args.message_id, "owner-ui"));
+      return withBus((bus) =>
+        bus.approveOwnerGate(args.message_id, "owner-ui", {
+          extend_max_hops: args.extend_max_hops,
+        }),
+      );
     }
 
     case "app_dismiss_held": {
@@ -368,6 +382,14 @@ export async function executeAppTool(
       return withBus((bus) => bus.markThreadRead(args.thread_id, "owner-ui"));
     }
 
+    case "app_set_thread_max_hops": {
+      const args = APP_TOOL_SCHEMAS.app_set_thread_max_hops.parse(parsedObj);
+      const thread = withBus((bus) =>
+        bus.setThreadMaxHops(args.thread_id, args.max_hops, "owner-ui"),
+      );
+      return { thread };
+    }
+
     case "app_close_thread_silently": {
       const args = APP_TOOL_SCHEMAS.app_close_thread_silently.parse(parsedObj);
       const res = withBus((bus) =>
@@ -415,12 +437,22 @@ export async function executeAppTool(
       const args = APP_TOOL_SCHEMAS.app_set_external_push_config.parse(parsedObj);
       return withBus((bus) => {
         let cfg = bus.getConfig();
+        let updatedActiveThreads = 0;
         if (args.project_alias && args.project_alias !== "*") {
           if (args.external_push_mode) {
             cfg = bus.setExternalPushMode(
               args.project_alias,
               args.external_push_mode === "inherit" ? null : args.external_push_mode,
             );
+          }
+          if (args.max_hops !== undefined) {
+            const res = bus.setProjectMaxHops(
+              args.project_alias,
+              args.max_hops,
+              Boolean(args.apply_max_hops_to_active_threads),
+            );
+            cfg = res.config;
+            updatedActiveThreads = res.updated_active_threads;
           }
         } else {
           cfg = bus.updateRouterNotificationConfig({
@@ -437,7 +469,11 @@ export async function executeAppTool(
             claude_permission_mode: args.claude_permission_mode,
           });
         }
-        return { router: cfg.router, projects: cfg.projects };
+        return {
+          router: cfg.router,
+          projects: cfg.projects,
+          updated_active_threads: updatedActiveThreads,
+        };
       });
     }
 
@@ -449,6 +485,7 @@ export async function executeAppTool(
           bus_config: {
             default_delivery_mode: res.config.default_delivery_mode,
             max_hops: res.config.max_hops,
+            hop_window_minutes: res.config.hop_window_minutes,
             inline_body_limit_bytes: res.config.inline_body_limit_bytes,
             inline_batch_limit_bytes: res.config.inline_batch_limit_bytes,
           },

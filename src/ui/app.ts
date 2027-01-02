@@ -94,6 +94,7 @@ interface ProjectSummary {
   default_role: string | null;
   delivery_mode: string;
   external_push_mode?: "passive" | "notify" | "wake" | null;
+  max_hops?: number | null;
   allow_push: boolean;
   allow_spawn_conversation: boolean;
 }
@@ -101,6 +102,7 @@ interface ProjectSummary {
 interface BusCoreConfig {
   default_delivery_mode: "passive" | "push";
   max_hops: number;
+  hop_window_minutes?: number;
   inline_body_limit_bytes: number;
   inline_batch_limit_bytes: number;
 }
@@ -818,15 +820,42 @@ async function selectApproval(
   }
 }
 
-async function handleApprove(msgId: string): Promise<void> {
+async function handleApprove(msgId: string, extendMaxHops?: number): Promise<void> {
   try {
-    await callAppTool("app_approve_owner_gate", { message_id: msgId });
+    const res = await callAppTool<{ thread?: { max_hops?: number } }>(
+      "app_approve_owner_gate",
+      {
+        message_id: msgId,
+        ...(extendMaxHops ? { extend_max_hops: extendMaxHops } : {}),
+      },
+    );
     if (state.selectedApprovalMsgId === msgId) {
       state.selectedApprovalMsgId = null;
       state.approvalThreadDetail = null;
       state.expandedApprovalHops.clear();
     }
-    showToast(`Approved ${msgId} — released for delivery & hop_count reset.`);
+    const newCap = res.thread?.max_hops;
+    showToast(
+      extendMaxHops && newCap
+        ? `Approved ${msgId} — hop_count reset & thread cap raised to ${newCap}.`
+        : `Approved ${msgId} — released for delivery & hop_count reset.`,
+    );
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function handleExtendThreadHops(threadId: string, nextMaxHops: number): Promise<void> {
+  try {
+    const res = await callAppTool<{ thread?: { max_hops?: number } }>(
+      "app_set_thread_max_hops",
+      {
+        thread_id: threadId,
+        max_hops: nextMaxHops,
+      },
+    );
+    showToast(`Thread ${threadId} max_hops raised to ${res.thread?.max_hops ?? nextMaxHops}.`);
     await refreshAll(true);
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true);
@@ -1419,6 +1448,11 @@ function renderInboxTab(): string {
               : ""
           }
           ${
+            !isThreadClosed && td.thread.max_hops < 200
+              ? `<button class="btn btn-sm" data-extend-thread-hops="${esc(td.thread.thread_id)}" data-next-max-hops="${Math.min(200, td.thread.max_hops + 20)}" title="Give this thread +20 more hops before loop protection pauses it">+20 Hops</button>`
+              : ""
+          }
+          ${
             !isThreadClosed
               ? `<button class="btn btn-sm" data-close-thread-silent="${esc(td.thread.thread_id)}" title="Mark CLOSED and settle pending deliveries without notifying or waking any agent">Close Silently</button>`
               : ""
@@ -1850,6 +1884,11 @@ function renderApprovalsTab(): string {
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="btn btn-sm" data-open-approval-in-inbox="${esc(sm.thread_id)}" data-open-approval-archived="${td?.thread.archived_at ? "true" : "false"}">Open in Inbox</button>
             <button class="btn btn-sm btn-danger" data-dismiss="${esc(sm.id)}">Dismiss</button>
+            ${
+              sd.hold_reason === "MAX_HOPS_EXCEEDED"
+                ? `<button class="btn btn-sm btn-primary" data-approve="${esc(sm.id)}" data-approve-extend="20" title="Approve, reset hop_count to 0, and raise this thread's max_hops cap by +20">Approve &amp; +20 Hops</button>`
+                : ""
+            }
             <button class="btn btn-sm btn-success" data-approve="${esc(sm.id)}">${esc(holdInfo.approveLabel)}</button>
           </div>
         </div>
@@ -1887,6 +1926,7 @@ function renderSessionsTab(): string {
   const busCfg: BusCoreConfig = state.snapshot?.bus_config ?? {
     default_delivery_mode: "passive",
     max_hops: 4,
+    hop_window_minutes: 10,
     inline_body_limit_bytes: 2048,
     inline_batch_limit_bytes: 6144,
   };
@@ -1923,6 +1963,24 @@ function renderSessionsTab(): string {
               <option value="passive" ${extMode === "passive" ? "selected" : ""}>Passive (hook only)</option>
               <option value="notify" ${extMode === "notify" ? "selected" : ""}>OS Notify</option>
               <option value="wake" ${extMode === "wake" ? "selected" : ""}>Auto-Wake</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--fg-2)">
+            <span>Max Hops:</span>
+            <select data-proj-max-hops="${esc(p.alias)}" aria-label="Max hops override for ${esc(p.alias)}" style="font-size:11px;padding:2px 6px">
+              <option value="inherit" ${p.max_hops == null ? "selected" : ""}>Inherit (${busCfg.max_hops})</option>
+              ${[8, 15, 25, 40, 60, 100]
+                .concat(
+                  p.max_hops != null && ![8, 15, 25, 40, 60, 100].includes(p.max_hops)
+                    ? [p.max_hops]
+                    : [],
+                )
+                .sort((a, b) => a - b)
+                .map(
+                  (v) =>
+                    `<option value="${v}" ${p.max_hops === v ? "selected" : ""}>${v} hops</option>`,
+                )
+                .join("")}
             </select>
           </div>
         </div>
@@ -2101,8 +2159,12 @@ function renderSessionsTab(): string {
           <div class="config-group-label">Messaging &amp; Loop Guardrails</div>
           <div class="retention-grid">
             <div class="field">
-              <label>Max Hops (per thread, 1–100)</label>
-              <input type="number" name="max_hops" min="1" max="100" value="${busCfg.max_hops}" required />
+              <label>Max Hops (per window/thread, 1–200)</label>
+              <input type="number" name="max_hops" min="1" max="200" value="${busCfg.max_hops}" required />
+            </div>
+            <div class="field">
+              <label title="Sliding burst window: only pauses if max_hops replies happen within this window (0 = classic total count)">Hop Window (min, 0=total)</label>
+              <input type="number" name="hop_window_minutes" min="0" max="1440" value="${busCfg.hop_window_minutes ?? 10}" required />
             </div>
             <div class="field">
               <label>Default Delivery Mode</label>
@@ -2998,7 +3060,18 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-approve]").forEach((el) => {
     el.addEventListener("click", () => {
       const id = el.dataset.approve;
-      if (id) void handleApprove(id);
+      const extend = el.dataset.approveExtend ? Number(el.dataset.approveExtend) : undefined;
+      if (id) void handleApprove(id, extend);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-extend-thread-hops]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tid = el.dataset.extendThreadHops;
+      const next = el.dataset.nextMaxHops ? Number(el.dataset.nextMaxHops) : NaN;
+      if (tid && Number.isInteger(next) && next > 0) {
+        void handleExtendThreadHops(tid, next);
+      }
     });
   });
 
@@ -3126,6 +3199,36 @@ function bindEvents(): void {
     });
   });
 
+  document.querySelectorAll<HTMLSelectElement>("[data-proj-max-hops]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const alias = el.dataset.projMaxHops;
+      const raw = el.value;
+      if (!alias) return;
+      const maxHops = raw === "inherit" ? null : Number(raw);
+      void (async () => {
+        try {
+          const res = await callAppTool<{ updated_active_threads?: number }>(
+            "app_set_external_push_config",
+            {
+              project_alias: alias,
+              max_hops: maxHops,
+              apply_max_hops_to_active_threads: true,
+            },
+          );
+          const bumped = res.updated_active_threads ?? 0;
+          showToast(
+            maxHops === null
+              ? `Project '${alias}' max_hops reset to inherit global.`
+              : `Project '${alias}' max_hops set to ${maxHops}${bumped > 0 ? ` (${bumped} active thread${bumped === 1 ? "" : "s"} updated)` : ""}.`,
+          );
+          await refreshAll(true);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      })();
+    });
+  });
+
   document.getElementById("chk-notify-held")?.addEventListener("change", (ev) => {
     const checked = (ev.target as HTMLInputElement).checked;
     void (async () => {
@@ -3236,6 +3339,7 @@ function bindEvents(): void {
           "app_update_bus_config",
           {
             max_hops: Number(fd.get("max_hops") ?? 4),
+            hop_window_minutes: Number(fd.get("hop_window_minutes") ?? 10),
             apply_max_hops_to_active_threads: applyActive,
             default_delivery_mode: String(fd.get("default_delivery_mode") ?? "passive"),
             inline_body_limit_bytes: Number(fd.get("inline_body_limit_bytes") ?? 2048),

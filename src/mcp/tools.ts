@@ -689,6 +689,7 @@ export function createMessengerMcpServer(
               default_role: proj.default_role ?? null,
               delivery_mode: proj.delivery_mode ?? cfg.default_delivery_mode,
               external_push_mode: proj.external_push_mode ?? null,
+              max_hops: proj.max_hops ?? null,
               allow_push: proj.allow_push !== false,
               allow_spawn_conversation: Boolean(proj.allow_spawn_conversation),
             }))
@@ -702,6 +703,7 @@ export function createMessengerMcpServer(
             bus_config: {
               default_delivery_mode: cfg.default_delivery_mode,
               max_hops: cfg.max_hops,
+              hop_window_minutes: cfg.hop_window_minutes,
               inline_body_limit_bytes: cfg.inline_body_limit_bytes,
               inline_batch_limit_bytes: cfg.inline_batch_limit_bytes,
             },
@@ -777,16 +779,20 @@ export function createMessengerMcpServer(
     "app_approve_owner_gate",
     {
       title: "Approve Held Message (Owner)",
-      description: "App-only: Approve a NEEDS-OWNER or MAX_HOPS held message and reset thread hop_count.",
+      description:
+        "App-only: Approve a NEEDS-OWNER or MAX_HOPS held message, reset thread hop_count, and optionally extend thread max_hops.",
       inputSchema: {
         message_id: z.string().min(1),
+        extend_max_hops: z.number().int().min(1).max(200).optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         const result = withBus((bus) =>
-          bus.approveOwnerGate(args.message_id, "owner-ui"),
+          bus.approveOwnerGate(args.message_id, "owner-ui", {
+            extend_max_hops: args.extend_max_hops,
+          }),
         );
         return formatSuccess(result as unknown as Record<string, unknown>);
       } catch (err) {
@@ -1030,6 +1036,30 @@ export function createMessengerMcpServer(
   );
 
   server.registerTool(
+    "app_set_thread_max_hops",
+    {
+      title: "Set Thread Max Hops (Owner)",
+      description:
+        "App-only: Update max_hops for a specific thread (1..200) without changing the global default.",
+      inputSchema: {
+        thread_id: z.string().min(1),
+        max_hops: z.number().int().min(1).max(200),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const thread = withBus((bus) =>
+          bus.setThreadMaxHops(args.thread_id, args.max_hops, "owner-ui"),
+        );
+        return formatSuccess({ thread });
+      } catch (err) {
+        return formatError(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "app_close_thread_silently",
     {
       title: "Close Thread Silently (Owner)",
@@ -1201,6 +1231,8 @@ export function createMessengerMcpServer(
       inputSchema: {
         project_alias: z.string().min(1).optional(),
         external_push_mode: z.enum([...EXTERNAL_PUSH_MODES, "inherit"]).optional(),
+        max_hops: z.number().int().min(1).max(200).nullable().optional(),
+        apply_max_hops_to_active_threads: z.boolean().optional(),
         notify_on_held: z.boolean().optional(),
         notify_on_external_wake: z.boolean().optional(),
         notify_sound: z.boolean().optional(),
@@ -1215,12 +1247,22 @@ export function createMessengerMcpServer(
       try {
         const result = withBus((bus) => {
           let cfg = bus.getConfig();
+          let updatedActiveThreads = 0;
           if (args.project_alias && args.project_alias !== "*") {
             if (args.external_push_mode) {
               cfg = bus.setExternalPushMode(
                 args.project_alias,
                 args.external_push_mode === "inherit" ? null : args.external_push_mode,
               );
+            }
+            if (args.max_hops !== undefined) {
+              const res = bus.setProjectMaxHops(
+                args.project_alias,
+                args.max_hops,
+                Boolean(args.apply_max_hops_to_active_threads),
+              );
+              cfg = res.config;
+              updatedActiveThreads = res.updated_active_threads;
             }
           } else {
             cfg = bus.updateRouterNotificationConfig({
@@ -1237,7 +1279,11 @@ export function createMessengerMcpServer(
               claude_permission_mode: args.claude_permission_mode,
             });
           }
-          return { router: cfg.router, projects: cfg.projects };
+          return {
+            router: cfg.router,
+            projects: cfg.projects,
+            updated_active_threads: updatedActiveThreads,
+          };
         });
         return formatSuccess(result);
       } catch (err) {
@@ -1251,10 +1297,11 @@ export function createMessengerMcpServer(
     {
       title: "Update Global Bus, Router & Mirror Config (Owner)",
       description:
-        "App-only: Update top-level config.json settings (max_hops, default_delivery_mode, inline limits, router polling/backoff/port, and Markdown mirror settings).",
+        "App-only: Update top-level config.json settings (max_hops, hop_window_minutes, default_delivery_mode, inline limits, router polling/backoff/port, and Markdown mirror settings).",
       inputSchema: {
         default_delivery_mode: z.enum(["passive", "push"]).optional(),
-        max_hops: z.number().int().min(1).max(100).optional(),
+        max_hops: z.number().int().min(1).max(200).optional(),
+        hop_window_minutes: z.number().int().min(0).max(1440).optional(),
         apply_max_hops_to_active_threads: z.boolean().optional(),
         inline_body_limit_bytes: z.number().int().min(256).max(1_048_576).optional(),
         inline_batch_limit_bytes: z.number().int().min(512).max(2_097_152).optional(),
@@ -1286,6 +1333,7 @@ export function createMessengerMcpServer(
           bus_config: {
             default_delivery_mode: res.config.default_delivery_mode,
             max_hops: res.config.max_hops,
+            hop_window_minutes: res.config.hop_window_minutes,
             inline_body_limit_bytes: res.config.inline_body_limit_bytes,
             inline_batch_limit_bytes: res.config.inline_batch_limit_bytes,
           },

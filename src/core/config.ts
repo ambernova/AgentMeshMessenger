@@ -14,6 +14,7 @@ import type {
 export const DEFAULT_CONFIG: AppConfig = {
   default_delivery_mode: "passive",
   max_hops: 4,
+  hop_window_minutes: 10,
   inline_body_limit_bytes: 2048,
   inline_batch_limit_bytes: 6144,
   projects: {},
@@ -72,6 +73,13 @@ export function loadConfig(configPath: string): AppConfig {
           proj.external_push_mode === "wake"
             ? proj.external_push_mode
             : undefined,
+        max_hops:
+          typeof proj.max_hops === "number" &&
+          Number.isInteger(proj.max_hops) &&
+          proj.max_hops >= 1 &&
+          proj.max_hops <= 200
+            ? proj.max_hops
+            : undefined,
         allow_push: typeof proj.allow_push === "boolean" ? proj.allow_push : undefined,
         allow_spawn_conversation:
           typeof proj.allow_spawn_conversation === "boolean"
@@ -98,6 +106,13 @@ export function loadConfig(configPath: string): AppConfig {
       typeof parsed.max_hops === "number" && Number.isInteger(parsed.max_hops) && parsed.max_hops > 0
         ? parsed.max_hops
         : DEFAULT_CONFIG.max_hops,
+    hop_window_minutes:
+      typeof parsed.hop_window_minutes === "number" &&
+      Number.isInteger(parsed.hop_window_minutes) &&
+      parsed.hop_window_minutes >= 0 &&
+      parsed.hop_window_minutes <= 1440
+        ? parsed.hop_window_minutes
+        : DEFAULT_CONFIG.hop_window_minutes,
     inline_body_limit_bytes:
       typeof parsed.inline_body_limit_bytes === "number" && parsed.inline_body_limit_bytes > 0
         ? parsed.inline_body_limit_bytes
@@ -414,6 +429,22 @@ function parseClaudePermissionMode(
     return raw;
   }
   return fallback;
+}
+
+export function resolveProjectMaxHops(
+  toProject: string,
+  fromProject: string,
+  config: AppConfig,
+): number {
+  const toOverride = config.projects[toProject]?.max_hops;
+  if (typeof toOverride === "number" && Number.isInteger(toOverride) && toOverride >= 1) {
+    return toOverride;
+  }
+  const fromOverride = config.projects[fromProject]?.max_hops;
+  if (typeof fromOverride === "number" && Number.isInteger(fromOverride) && fromOverride >= 1) {
+    return fromOverride;
+  }
+  return config.max_hops;
 }
 
 export function resolveEffectiveDeliveryMode(
