@@ -260,6 +260,13 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE injection_receipts ADD COLUMN ack_token TEXT;
     `,
   },
+  {
+    version: 11,
+    name: "session_live_turn_id",
+    sql: `
+      ALTER TABLE sessions ADD COLUMN live_turn_id TEXT;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

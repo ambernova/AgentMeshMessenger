@@ -636,9 +636,21 @@ function runSetupClient(
       : existsSync(join(pluginBinDir, "mcp-server.mjs"))
         ? join(pluginBinDir, "mcp-server.mjs")
         : join(scriptDir, "mcp-server.mjs");
+  const codexPluginBinDir = join(
+    homedir(),
+    ".codex",
+    "plugins",
+    "agent-mesh-messenger",
+    "bin",
+  );
   const claudeHookPath = existsSync(join(pluginBinDir, "hook-claude.mjs"))
     ? join(pluginBinDir, "hook-claude.mjs")
     : join(scriptDir, "hook-claude.mjs");
+  const codexHookPath = existsSync(join(codexPluginBinDir, "hook-codex.mjs"))
+    ? join(codexPluginBinDir, "hook-codex.mjs")
+    : existsSync(join(pluginBinDir, "hook-codex.mjs"))
+      ? join(pluginBinDir, "hook-codex.mjs")
+      : join(scriptDir, "hook-codex.mjs");
 
   const normalizedClient =
     target === "claude" || target === "claude-code" ? "claude-code" : target;
@@ -774,6 +786,26 @@ function runSetupClient(
     console.log(`[mcp_servers.agent-mesh]`);
     console.log(`command = "node"`);
     console.log(`args = ${JSON.stringify(serverArgs)}`);
+    console.log("\n2) Recommended: enable lifecycle & Stop idle hooks in ~/.codex/hooks.json (then trust via /hooks in Codex):");
+    console.log(
+      JSON.stringify(
+        {
+          hooks: {
+            SessionStart: [
+              { hooks: [{ type: "command", command: `node ${codexHookPath}` }] },
+            ],
+            UserPromptSubmit: [
+              { hooks: [{ type: "command", command: `node ${codexHookPath}` }] },
+            ],
+            Stop: [
+              { hooks: [{ type: "command", command: `node ${codexHookPath} --event Stop` }] },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+    );
   } else {
     console.log("Add to your MCP client configuration (e.g., .cursor/mcp.json or mcp.json):");
     console.log(

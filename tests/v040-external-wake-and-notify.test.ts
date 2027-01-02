@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { MessageBus } from "../src/core/bus.js";
 import { executeAppTool } from "../src/mcp/app-dispatch.js";
@@ -11,9 +12,12 @@ import { formatPushEnvelope, PushRouterEngine } from "../src/router/engine.js";
 import {
   extractNativeSessionId,
   isExternalSessionBusy,
+  probeCodexThreadHistoryStatus,
   type ExternalDispatcher,
+  type ExternalStatusProbeRequest,
   type ExternalWakeRequest,
   type ExternalWakeResult,
+  type LiveExternalTurnStatus,
   type OsNotificationRequest,
 } from "../src/router/external.js";
 
@@ -442,5 +446,272 @@ describe("v0.4.0: Autonomous External Wake (Claude Code & Codex), Stop Idle Hook
     } finally {
       bus.close();
     }
+  });
+
+  it("normalizes bare and codex-prefixed UUIDs on Stop hooks, reconciles live Codex thread_turns, enforces monotonic turn ordering, and preserves busy/held/acked invariants", async () => {
+    const home = makeTempHome({
+      external_push_mode: "wake",
+      external_busy_stale_seconds: 600,
+    });
+    const codexHookPath = resolve("dist/hook-codex.mjs");
+    const mainBareUuid = "01a2a6ba-8357-7883-a319-9dea135a2f23";
+    const mainPrefixedUuid = `codex-${mainBareUuid}`;
+    const workerUuid = "01a2d195-d9da-75b0-b032-1ee8e5fad439";
+
+    const bus = new MessageBus(home);
+    bus.registerOrTouchSession({
+      conversation_id: mainBareUuid,
+      workspace_paths: ["/ws/repo-codex"],
+      cwd: "/ws/repo-codex",
+      client_type: "codex",
+      title: "Codex Main",
+      live_run_state: "RUN_STATE_IDLE",
+    });
+    bus.registerOrTouchSession({
+      conversation_id: workerUuid,
+      workspace_paths: ["/ws/repo-claude"],
+      cwd: "/ws/repo-claude",
+      client_type: "codex",
+      title: "Codex Worker",
+      live_run_state: "RUN_STATE_IDLE",
+    });
+
+    // 1. Send MSG-1 to bare UUID and wake it -> marks RUN_STATE_RUNNING
+    const msg1 = bus.sendMessage({
+      conversation_id: workerUuid,
+      to_project: "repo-codex",
+      to_conversation_id: mainBareUuid,
+      topic: "turn-1",
+      body: "First message to Main",
+      status: "OPEN",
+    });
+
+    let probeResult: LiveExternalTurnStatus | null = null;
+    const ext: ExternalDispatcher & { wakes: ExternalWakeRequest[] } = {
+      wakes: [],
+      async wakeSession(req: ExternalWakeRequest): Promise<ExternalWakeResult> {
+        this.wakes.push(req);
+        return { method: "mock-codex-queue" };
+      },
+      async sendOsNotification(): Promise<boolean> {
+        return true;
+      },
+      async probeSessionStatus(_req: ExternalStatusProbeRequest): Promise<LiveExternalTurnStatus | null> {
+        return probeResult;
+      },
+    };
+    const router = new PushRouterEngine({
+      homeDir: home,
+      client: new MockRuntimeClient(),
+      externalDispatcher: ext,
+    });
+
+    const t1 = await router.tickOnce();
+    assert.deepEqual(t1.woken_external, [msg1.message.id]);
+    assert.equal(ext.wakes.length, 1);
+    assert.equal(bus.getSession(mainBareUuid)?.live_run_state, "RUN_STATE_RUNNING");
+
+    // 2. Send MSG-2 while Main is running -> deferred with TARGET_BUSY_RUNNING
+    const msg2 = bus.sendMessage({
+      conversation_id: workerUuid,
+      to_project: "repo-codex",
+      to_conversation_id: mainBareUuid,
+      topic: "turn-2",
+      body: "Second message within 600s window",
+      status: "OPEN",
+    });
+    const t2 = await router.tickOnce();
+    assert.deepEqual(t2.deferred_busy, [msg2.message.id]);
+    assert.equal(ext.wakes.length, 1);
+    assert.equal(bus.getDeliveryStatus(msg2.message.id)?.last_error, "TARGET_BUSY_RUNNING");
+
+    // 3. Fire Stop hook using BARE UUID -> updates existing bare row (no duplicate!), clears busy backoff
+    execFileSync(process.execPath, [codexHookPath, "--event", "Stop", "--data-dir", home], {
+      input: JSON.stringify({
+        session_id: mainBareUuid,
+        turn_id: "turn-1",
+        cwd: "/ws/repo-codex",
+        hook_event_name: "Stop",
+      }),
+      encoding: "utf8",
+    });
+    assert.equal(bus.getSession(mainBareUuid)?.live_run_state, "RUN_STATE_IDLE");
+    assert.equal(
+      bus.listSessions("repo-codex").filter((s) => s.client_type === "codex").length,
+      1,
+      "Stop hook must not create duplicate codex-prefixed session row",
+    );
+
+    // Next tick delivers MSG-2 immediately (backoff cleared on Stop!)
+    const t3 = await router.tickOnce();
+    assert.deepEqual(t3.woken_external, [msg2.message.id]);
+    assert.equal(ext.wakes.length, 2);
+    assert.equal(bus.getDeliveryStatus(msg2.message.id)?.last_error, null);
+
+    // Ack MSG-2 using codex-prefixed twin ID -> authorized and clears any error
+    const ack2 = bus.ackMessages({
+      conversation_id: mainPrefixedUuid,
+      message_ids: [msg2.message.id],
+    });
+    assert.deepEqual(ack2.acked_ids, [msg2.message.id]);
+    assert.deepEqual(ack2.unauthorized_ids, []);
+
+    // 4. Fire Stop hook using PREFIXED `codex-<uuid>` -> still updates the exact bare UUID row!
+    const msg3 = bus.sendMessage({
+      conversation_id: workerUuid,
+      to_project: "repo-codex",
+      to_conversation_id: mainPrefixedUuid,
+      topic: "turn-3",
+      body: "Third message addressed with codex- prefix",
+      status: "OPEN",
+    });
+    const t4Busy = await router.tickOnce();
+    assert.deepEqual(t4Busy.deferred_busy, [msg3.message.id]);
+
+    execFileSync(process.execPath, [codexHookPath, "--event", "Stop", "--data-dir", home], {
+      input: JSON.stringify({
+        session_id: mainPrefixedUuid,
+        turn_id: "turn-2",
+        cwd: "/ws/repo-codex",
+        hook_event_name: "Stop",
+      }),
+      encoding: "utf8",
+    });
+    assert.equal(bus.getSession(mainBareUuid)?.live_run_state, "RUN_STATE_IDLE");
+    assert.equal(
+      bus.listSessions("repo-codex").filter((s) => s.client_type === "codex").length,
+      1,
+      "Prefixed Stop hook must update existing bare UUID row without duplicates",
+    );
+    const t4 = await router.tickOnce();
+    assert.deepEqual(t4.woken_external, [msg3.message.id]);
+    assert.equal(ext.wakes.length, 3);
+
+    // 5. Missing Stop hook: live Codex thread_history_1.sqlite reconciliation clears stale RUNNING immediately
+    const codexHome = mkdtempSync(join(tmpdir(), "agy-codex-home-"));
+    tempDirs.push(codexHome);
+    const histDb = new DatabaseSync(join(codexHome, "thread_history_1.sqlite"));
+    histDb.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        rollout_ordinal INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at INTEGER,
+        completed_at INTEGER
+      );
+      CREATE INDEX idx_thread_turns_page ON thread_turns (thread_id, rollout_ordinal);
+    `);
+    const nowSec = Math.floor(Date.now() / 1000);
+    histDb
+      .prepare(
+        "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(mainBareUuid, "turn-3", 1, "completed", nowSec - 5, nowSec + 2);
+    histDb.close();
+
+    const probedIdle = probeCodexThreadHistoryStatus(mainBareUuid, codexHome);
+    assert.equal(probedIdle?.state, "idle");
+    assert.equal(probedIdle?.turn_id, "turn-3");
+    assert.equal(probedIdle?.source, "codex-thread-history");
+
+    // Queue MSG-4 while session is still marked RUN_STATE_RUNNING (simulating missed Stop hook)
+    const msg4 = bus.sendMessage({
+      conversation_id: workerUuid,
+      to_project: "repo-codex",
+      to_conversation_id: mainBareUuid,
+      topic: "turn-4-reconcile",
+      body: "Reconcile via live Codex thread_turns when Stop was missed",
+      status: "OPEN",
+    });
+    probeResult = probedIdle;
+    const t5 = await router.tickOnce();
+    assert.deepEqual(t5.woken_external, [msg4.message.id]);
+    assert.equal(ext.wakes.length, 4);
+
+    // 6. Genuinely busy recipient (probe reports inProgress) MUST stay queued, even if bus had IDLE
+    bus.updateSessionRuntimeMetadata(mainBareUuid, {
+      live_run_state: "RUN_STATE_IDLE",
+      live_turn_id: "turn-4",
+    });
+    probeResult = {
+      state: "running",
+      turn_id: "turn-5-live",
+      started_at: new Date(Date.now() + 5000).toISOString(),
+      completed_at: null,
+      source: "codex-thread-history",
+    };
+    const msg5Busy = bus.sendMessage({
+      conversation_id: workerUuid,
+      to_project: "repo-codex",
+      to_conversation_id: mainBareUuid,
+      topic: "turn-5-genuinely-busy",
+      body: "Must defer while live turn is inProgress",
+      status: "OPEN",
+    });
+    const t6 = await router.tickOnce();
+    assert.deepEqual(t6.deferred_busy, [msg5Busy.message.id]);
+    assert.equal(ext.wakes.length, 4);
+
+    // 7. Monotonic guard: delayed old Stop (older turn_id or older timestamp) must NOT clear newer active turn
+    const activeTurnStamp = bus.getSession(mainBareUuid)?.live_state_updated_at ?? "";
+    bus.updateSessionRuntimeMetadata(mainBareUuid, {
+      live_run_state: "RUN_STATE_IDLE",
+      live_turn_id: "turn-4-old",
+      live_state_at: new Date(Date.now() + 10_000).toISOString(),
+    });
+    assert.equal(
+      bus.getSession(mainBareUuid)?.live_run_state,
+      "RUN_STATE_RUNNING",
+      "Stop for older turn_id must not clear newer active turn_id",
+    );
+    bus.updateSessionRuntimeMetadata(mainBareUuid, {
+      live_run_state: "RUN_STATE_IDLE",
+      live_state_at: new Date(Date.parse(activeTurnStamp) - 1000).toISOString(),
+    });
+    assert.equal(
+      bus.getSession(mainBareUuid)?.live_run_state,
+      "RUN_STATE_RUNNING",
+      "Delayed event with older timestamp must not overwrite newer state",
+    );
+
+    // 8. Inbox ack before retry clears stale TARGET_BUSY_RUNNING and is NEVER resent once idle
+    const ack5 = bus.ackMessages({
+      conversation_id: mainBareUuid,
+      message_ids: [msg5Busy.message.id],
+    });
+    assert.deepEqual(ack5.acked_ids, [msg5Busy.message.id]);
+    assert.equal(
+      bus.getDeliveryStatus(msg5Busy.message.id)?.last_error,
+      null,
+      "Acknowledging a previously busy-deferred message must clear stale last_error",
+    );
+
+    // 9. Held NEEDS-OWNER message stays held even when target is confirmed idle
+    const msg6Held = bus.sendMessage({
+      conversation_id: workerUuid,
+      to_project: "repo-codex",
+      to_conversation_id: mainBareUuid,
+      topic: "held-gate",
+      body: "Needs owner approval before wake",
+      status: "NEEDS-OWNER",
+    });
+    probeResult = {
+      state: "idle",
+      turn_id: "turn-5-live",
+      completed_at: new Date(Date.now() + 20_000).toISOString(),
+      source: "codex-thread-history",
+    };
+    bus.updateSessionRuntimeMetadata(mainBareUuid, {
+      live_run_state: "RUN_STATE_IDLE",
+      live_turn_id: "turn-5-live",
+      live_state_at: new Date(Date.now() + 20_000).toISOString(),
+    });
+    const t7 = await router.tickOnce();
+    assert.equal(ext.wakes.length, 4, "Neither acked msg5 nor held msg6 may be woken");
+    assert.equal(bus.getDeliveryStatus(msg6Held.message.id)?.delivery_state, "held_owner");
+    assert.equal(t7.woken_external.length, 0);
+
+    bus.close();
   });
 });

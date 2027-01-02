@@ -169,6 +169,7 @@ export interface SessionRecord {
   title: string | null;
   live_run_state: string | null;
   live_state_updated_at: string | null;
+  live_turn_id?: string | null;
   identity_injected_at: string | null;
   started_at: string;
   last_seen_at: string;

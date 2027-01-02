@@ -1,7 +1,9 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { getMessengerPaths } from "../core/paths.js";
 import type {
   ClaudePermissionMode,
@@ -45,9 +47,27 @@ export interface OsNotificationRequest {
   category?: "OWNER_APPROVAL" | "INFO";
 }
 
+export interface LiveExternalTurnStatus {
+  state: "running" | "idle" | "unknown";
+  turn_id?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  source: string;
+}
+
+export interface ExternalStatusProbeRequest {
+  clientType: string;
+  nativeSessionId: string;
+  conversationId: string;
+  cwd?: string;
+}
+
 export interface ExternalDispatcher {
   wakeSession(req: ExternalWakeRequest): Promise<ExternalWakeResult>;
   sendOsNotification(req: OsNotificationRequest): Promise<boolean>;
+  probeSessionStatus?(
+    req: ExternalStatusProbeRequest,
+  ): Promise<LiveExternalTurnStatus | null>;
 }
 
 /**
@@ -149,11 +169,105 @@ function spawnDetached(
   });
 }
 
+export function epochToIso(raw: number | string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  // Codex stores unix seconds; defensively accept ms if > 1e12
+  const ms = num > 1e12 ? num : num * 1000;
+  return new Date(ms).toISOString();
+}
+
+export function probeCodexThreadHistoryStatus(
+  nativeSessionId: string,
+  codexHomeDir?: string,
+): LiveExternalTurnStatus | null {
+  const baseDir =
+    codexHomeDir?.trim() ||
+    process.env.AGY_CODEX_HOME?.trim() ||
+    process.env.CODEX_HOME?.trim() ||
+    join(homedir(), ".codex");
+  const historyDbPath = join(baseDir, "thread_history_1.sqlite");
+  if (!existsSync(historyDbPath)) {
+    return null;
+  }
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(historyDbPath, { readOnly: true });
+    const row = db
+      .prepare(
+        `SELECT turn_id, status, started_at, completed_at
+         FROM thread_turns
+         WHERE thread_id = ?
+         ORDER BY rollout_ordinal DESC
+         LIMIT 1`,
+      )
+      .get(nativeSessionId) as
+      | {
+          turn_id?: string | null;
+          status?: string | null;
+          started_at?: number | null;
+          completed_at?: number | null;
+        }
+      | undefined;
+    if (!row || !row.status) {
+      return null;
+    }
+    const status = String(row.status);
+    if (status === "inProgress") {
+      return {
+        state: "running",
+        turn_id: row.turn_id ?? null,
+        started_at: epochToIso(row.started_at),
+        completed_at: null,
+        source: "codex-thread-history",
+      };
+    }
+    if (
+      status === "completed" ||
+      status === "failed" ||
+      status === "interrupted"
+    ) {
+      return {
+        state: "idle",
+        turn_id: row.turn_id ?? null,
+        started_at: epochToIso(row.started_at),
+        completed_at: epochToIso(row.completed_at),
+        source: "codex-thread-history",
+      };
+    }
+    return {
+      state: "unknown",
+      turn_id: row.turn_id ?? null,
+      started_at: epochToIso(row.started_at),
+      completed_at: epochToIso(row.completed_at),
+      source: "codex-thread-history",
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
 export class LiveExternalDispatcher implements ExternalDispatcher {
   private readonly homeDir?: string;
 
   constructor(homeDir?: string) {
     this.homeDir = homeDir;
+  }
+
+  async probeSessionStatus(
+    req: ExternalStatusProbeRequest,
+  ): Promise<LiveExternalTurnStatus | null> {
+    if (req.clientType === "codex" && req.nativeSessionId) {
+      return probeCodexThreadHistoryStatus(req.nativeSessionId);
+    }
+    return null;
   }
 
   private tryEnqueueMacosTrayNotification(payload: {

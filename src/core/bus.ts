@@ -69,6 +69,10 @@ export interface RegisterSessionInput {
   model_name?: string | null;
   title?: string | null;
   live_run_state?: string | null;
+  /** Optional ISO timestamp of when the state event occurred (for monotonic ordering). */
+  live_state_at?: string | null;
+  /** Optional turn identifier associated with the running/idle transition. */
+  live_turn_id?: string | null;
   is_subagent?: boolean;
   parent_conversation_id?: string | null;
   /** When true (e.g. SessionStart / active hook), unarchive a non-subagent session archived by SessionEnd and restore accept_incoming unless owner opted out. */
@@ -78,6 +82,10 @@ export interface RegisterSessionInput {
 export interface SessionRuntimeMetadata {
   title?: string | null;
   live_run_state?: string | null;
+  /** Optional ISO timestamp of when the state event occurred (for monotonic ordering). */
+  live_state_at?: string | null;
+  /** Optional turn identifier associated with the running/idle transition. */
+  live_turn_id?: string | null;
   is_subagent?: boolean;
   parent_conversation_id?: string | null;
   is_archived?: boolean;
@@ -283,6 +291,7 @@ interface SessionRow {
   title: string | null;
   live_run_state: string | null;
   live_state_updated_at: string | null;
+  live_turn_id?: string | null;
   identity_injected_at: string | null;
   started_at: string;
   last_seen_at: string;
@@ -386,6 +395,85 @@ const JOINED_SELECT = `
   LEFT JOIN sessions st ON st.conversation_id = COALESCE(d.acked_by_conversation_id, d.target_conversation_id, m.to_conversation_id)
 `;
 
+const CODEX_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function getCodexSessionVariants(rawId: string): {
+  nativeUuid: string;
+  bareId: string;
+  prefixedId: string;
+} | null {
+  const trimmed = rawId.trim();
+  if (!trimmed) return null;
+  if (CODEX_UUID_RE.test(trimmed)) {
+    return {
+      nativeUuid: trimmed,
+      bareId: trimmed,
+      prefixedId: `codex-${trimmed}`,
+    };
+  }
+  if (trimmed.startsWith("codex-")) {
+    const bare = trimmed.slice("codex-".length);
+    if (CODEX_UUID_RE.test(bare)) {
+      return {
+        nativeUuid: bare,
+        bareId: bare,
+        prefixedId: trimmed,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Enforces monotonic event ordering and turn-identity protection for session
+ * live_run_state transitions:
+ * - A delayed event with eventAt < existing.live_state_updated_at cannot overwrite newer state.
+ * - A Stop/idle event carrying an older turn_id cannot clear a newer active turn's RUN_STATE_RUNNING.
+ */
+export function shouldApplySessionStateTransition(
+  existing: {
+    live_run_state: string | null;
+    live_state_updated_at: string | null;
+    live_turn_id?: string | null;
+  },
+  incoming: {
+    live_run_state: string | null | undefined;
+    event_at: string;
+    turn_id?: string | null;
+  },
+): boolean {
+  if (!incoming.live_run_state) {
+    return false;
+  }
+  const existingMs = existing.live_state_updated_at
+    ? Date.parse(existing.live_state_updated_at)
+    : NaN;
+  const incomingMs = Date.parse(incoming.event_at);
+
+  // Never let an older timestamp overwrite a newer recorded state transition
+  if (
+    !Number.isNaN(existingMs) &&
+    !Number.isNaN(incomingMs) &&
+    incomingMs < existingMs
+  ) {
+    return false;
+  }
+
+  // Never let a delayed Stop/idle for a previous turn clear a newer active turn
+  if (
+    incoming.live_run_state === "RUN_STATE_IDLE" &&
+    existing.live_run_state === "RUN_STATE_RUNNING" &&
+    existing.live_turn_id &&
+    incoming.turn_id &&
+    incoming.turn_id !== existing.live_turn_id
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 function mapSessionRow(row: SessionRow): SessionRecord {
   return {
     conversation_id: row.conversation_id,
@@ -403,6 +491,7 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     title: row.title ?? null,
     live_run_state: row.live_run_state ?? null,
     live_state_updated_at: row.live_state_updated_at ?? null,
+    live_turn_id: row.live_turn_id ?? null,
     identity_injected_at: row.identity_injected_at,
     started_at: row.started_at,
     last_seen_at: row.last_seen_at,
@@ -537,21 +626,140 @@ export class MessageBus {
     this.db.close();
   }
 
+  /**
+   * Resolves a Codex session identifier across bare `<uuid>` and `codex-<uuid>` forms
+   * strictly by exact UUID equivalence (never by worktree or title).
+   * Preserves exact existing IDs without creating duplicate rows.
+   */
+  resolveCodexSessionId(rawId: string, clientTypeHint?: string): string {
+    const trimmed = rawId.trim();
+    if (!trimmed) return trimmed;
+    const exact = this.db
+      .prepare("SELECT conversation_id FROM sessions WHERE conversation_id = ?")
+      .get(trimmed) as { conversation_id: string } | undefined;
+    if (exact) {
+      return exact.conversation_id;
+    }
+    const variants = getCodexSessionVariants(trimmed);
+    if (!variants) {
+      return trimmed;
+    }
+    const isCodexContext =
+      clientTypeHint === "codex" || trimmed.startsWith("codex-");
+    const alternate =
+      trimmed === variants.bareId ? variants.prefixedId : variants.bareId;
+    const twin = this.db
+      .prepare(
+        "SELECT conversation_id, client_type FROM sessions WHERE conversation_id = ?",
+      )
+      .get(alternate) as
+      | { conversation_id: string; client_type: string | null }
+      | undefined;
+    if (twin && (twin.client_type === "codex" || isCodexContext)) {
+      return twin.conversation_id;
+    }
+    return trimmed;
+  }
+
+  private getCodexEquivalentIds(
+    conversationId: string,
+    clientType?: string | null,
+  ): string[] {
+    const variants = getCodexSessionVariants(conversationId);
+    if (
+      variants &&
+      (clientType === "codex" || conversationId.startsWith("codex-"))
+    ) {
+      return [variants.bareId, variants.prefixedId];
+    }
+    return [conversationId];
+  }
+
+  private clearBusyBackoffForSessionTx(
+    conversationId: string,
+    projectAlias: string | null,
+    clientType: string | null,
+    now: string,
+  ): number {
+    const ids = this.getCodexEquivalentIds(conversationId, clientType);
+    const idPlaceholders = ids.map(() => "?").join(", ");
+    const params: string[] = [now, ...ids];
+    let projectClause = "";
+    if (projectAlias) {
+      projectClause = " OR (target_conversation_id IS NULL AND to_project = ?)";
+      params.push(projectAlias);
+    }
+    const res = this.db
+      .prepare(
+        `UPDATE deliveries
+         SET next_attempt_at = NULL,
+             updated_at = ?
+         WHERE state = 'pending'
+           AND last_error = 'TARGET_BUSY_RUNNING'
+           AND (target_conversation_id IN (${idPlaceholders})${projectClause})`,
+      )
+      .run(...params);
+    return Number(res.changes ?? 0);
+  }
+
+  clearBusyBackoffForSession(conversationId: string): number {
+    const now = new Date().toISOString();
+    return withImmediateTransaction(this.db, () => {
+      const resolvedId = this.resolveCodexSessionId(conversationId);
+      const sess = this.db
+        .prepare(
+          "SELECT conversation_id, project_alias, client_type FROM sessions WHERE conversation_id = ?",
+        )
+        .get(resolvedId) as
+        | { conversation_id: string; project_alias: string; client_type: string | null }
+        | undefined;
+      if (!sess) return 0;
+      return this.clearBusyBackoffForSessionTx(
+        sess.conversation_id,
+        sess.project_alias,
+        sess.client_type,
+        now,
+      );
+    });
+  }
+
   registerOrTouchSession(input: RegisterSessionInput): SessionRecord {
     const config = this.getConfig();
     const alias = resolveProjectAlias(input.workspace_paths, input.cwd, config);
     const now = new Date().toISOString();
+    const stateEventAt = input.live_state_at?.trim() || now;
     const pathsJson = JSON.stringify(input.workspace_paths ?? []);
     const cwd = input.cwd ?? input.workspace_paths[0] ?? "";
 
     return withImmediateTransaction(this.db, () => {
+      const effectiveConversationId = this.resolveCodexSessionId(
+        input.conversation_id,
+        input.client_type,
+      );
       const existing = this.db
         .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
-        .get(input.conversation_id) as SessionRow | undefined;
+        .get(effectiveConversationId) as SessionRow | undefined;
 
+      let transitionedToIdle = false;
       if (existing) {
         const aliasChanged = existing.project_alias !== alias;
         const reactivate = input.reactivate_archived ? 1 : 0;
+        const applyState = shouldApplySessionStateTransition(existing, {
+          live_run_state: input.live_run_state,
+          event_at: stateEventAt,
+          turn_id: input.live_turn_id,
+        });
+        const nextRunState = applyState ? (input.live_run_state ?? null) : null;
+        const nextStateAt = applyState ? stateEventAt : null;
+        const nextTurnId = applyState
+          ? input.live_turn_id !== undefined
+            ? input.live_turn_id
+            : nextRunState === "RUN_STATE_RUNNING"
+              ? null
+              : existing.live_turn_id ?? null
+          : existing.live_turn_id ?? null;
+        transitionedToIdle = applyState && nextRunState === "RUN_STATE_IDLE";
+
         this.db
           .prepare(
             `UPDATE sessions
@@ -563,7 +771,8 @@ export class MessageBus {
                  role = COALESCE(?, role),
                  title = COALESCE(?, title),
                  live_run_state = COALESCE(?, live_run_state),
-                 live_state_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE live_state_updated_at END,
+                 live_state_updated_at = COALESCE(?, live_state_updated_at),
+                 live_turn_id = ?,
                  is_subagent = CASE WHEN ? = 1 THEN 1 ELSE is_subagent END,
                  parent_conversation_id = COALESCE(?, parent_conversation_id),
                  is_archived = CASE WHEN ? = 1 AND ? = 0 AND is_subagent = 0 THEN 0 ELSE is_archived END,
@@ -584,9 +793,9 @@ export class MessageBus {
             input.model_name ?? null,
             input.role ?? null,
             input.title ?? null,
-            input.live_run_state ?? null,
-            input.live_run_state ?? null,
-            now,
+            nextRunState,
+            nextStateAt,
+            nextTurnId,
             input.is_subagent ? 1 : 0,
             input.parent_conversation_id ?? null,
             reactivate,
@@ -595,22 +804,23 @@ export class MessageBus {
             reactivate,
             aliasChanged ? 1 : 0,
             now,
-            input.conversation_id,
+            effectiveConversationId,
           );
       } else {
         const isSub = input.is_subagent ? 1 : 0;
         const clientType = input.client_type?.trim() || "antigravity";
+        transitionedToIdle = input.live_run_state === "RUN_STATE_IDLE";
         this.db
           .prepare(
             `INSERT INTO sessions (
               conversation_id, project_alias, client_type, workspace_paths_json, cwd, model_name,
               role, topics_json, accept_incoming, is_subagent, parent_conversation_id,
-              is_archived, title, live_run_state, live_state_updated_at,
+              is_archived, title, live_run_state, live_state_updated_at, live_turn_id,
               identity_injected_at, started_at, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 0, ?, ?, ?, ?, NULL, ?, ?)`,
           )
           .run(
-            input.conversation_id,
+            effectiveConversationId,
             alias,
             clientType,
             pathsJson,
@@ -622,13 +832,14 @@ export class MessageBus {
             input.parent_conversation_id ?? null,
             input.title ?? null,
             input.live_run_state ?? null,
-            input.live_run_state ? now : null,
+            input.live_run_state ? stateEventAt : null,
+            input.live_turn_id ?? null,
             now,
             now,
           );
 
         this.audit.log("session_registered", {
-          conversation_id: input.conversation_id,
+          conversation_id: effectiveConversationId,
           project_alias: alias,
           client_type: clientType,
           is_subagent: Boolean(input.is_subagent),
@@ -637,7 +848,35 @@ export class MessageBus {
 
       const row = this.db
         .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
-        .get(input.conversation_id) as unknown as SessionRow;
+        .get(effectiveConversationId) as unknown as SessionRow;
+
+      if (transitionedToIdle) {
+        this.clearBusyBackoffForSessionTx(
+          row.conversation_id,
+          row.project_alias,
+          row.client_type ?? null,
+          now,
+        );
+      }
+
+      // Deduplicate: archive any alternate Codex bare/prefixed twin row for the exact same UUID
+      const codexVariants =
+        row.client_type === "codex"
+          ? getCodexSessionVariants(row.conversation_id)
+          : null;
+      if (codexVariants) {
+        const twinId =
+          row.conversation_id === codexVariants.bareId
+            ? codexVariants.prefixedId
+            : codexVariants.bareId;
+        this.db
+          .prepare(
+            `UPDATE sessions
+             SET is_archived = 1, accept_incoming = 0
+             WHERE conversation_id = ? AND is_archived = 0`,
+          )
+          .run(twinId);
+      }
 
       // Deduplicate: when a native UUID external session registers via hook for a (client_type, cwd),
       // archive any ephemeral synthetic MCP bridge row (<client>-<8hex>) for the same workspace.
@@ -869,9 +1108,10 @@ export class MessageBus {
   }
 
   getSession(conversationId: string): SessionRecord | null {
+    const resolvedId = this.resolveCodexSessionId(conversationId);
     const row = this.db
       .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
-      .get(conversationId) as SessionRow | undefined;
+      .get(resolvedId) as SessionRow | undefined;
     return row ? mapSessionRow(row) : null;
   }
 
@@ -882,9 +1122,10 @@ export class MessageBus {
   touchExistingSession(conversationId: string): SessionRecord | null {
     const now = new Date().toISOString();
     return withImmediateTransaction(this.db, () => {
+      const resolvedId = this.resolveCodexSessionId(conversationId);
       const existing = this.db
         .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
-        .get(conversationId) as SessionRow | undefined;
+        .get(resolvedId) as SessionRow | undefined;
       if (!existing) return null;
       this.db
         .prepare(
@@ -894,10 +1135,10 @@ export class MessageBus {
                last_seen_at = ?
            WHERE conversation_id = ?`,
         )
-        .run(now, conversationId);
+        .run(now, resolvedId);
       const updated = this.db
         .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
-        .get(conversationId) as unknown as SessionRow;
+        .get(resolvedId) as unknown as SessionRow;
       return mapSessionRow(updated);
     });
   }
@@ -1036,15 +1277,39 @@ export class MessageBus {
     meta: SessionRuntimeMetadata,
   ): void {
     const now = new Date().toISOString();
+    const stateEventAt = meta.live_state_at?.trim() || now;
     withImmediateTransaction(this.db, () => {
+      const resolvedId = this.resolveCodexSessionId(conversationId);
+      const existing = this.db
+        .prepare("SELECT * FROM sessions WHERE conversation_id = ?")
+        .get(resolvedId) as SessionRow | undefined;
+      if (!existing) {
+        return;
+      }
       const isSub = meta.is_subagent === true ? 1 : meta.is_subagent === false ? 0 : null;
       const isArch = meta.is_archived === true ? 1 : meta.is_archived === false ? 0 : null;
+      const applyState = shouldApplySessionStateTransition(existing, {
+        live_run_state: meta.live_run_state,
+        event_at: stateEventAt,
+        turn_id: meta.live_turn_id,
+      });
+      const nextRunState = applyState ? (meta.live_run_state ?? null) : null;
+      const nextStateAt = applyState ? stateEventAt : null;
+      const nextTurnId = applyState
+        ? meta.live_turn_id !== undefined
+          ? meta.live_turn_id
+          : nextRunState === "RUN_STATE_RUNNING"
+            ? null
+            : existing.live_turn_id ?? null
+        : existing.live_turn_id ?? null;
+
       this.db
         .prepare(
           `UPDATE sessions
            SET title = COALESCE(?, title),
                live_run_state = COALESCE(?, live_run_state),
-               live_state_updated_at = ?,
+               live_state_updated_at = COALESCE(?, live_state_updated_at),
+               live_turn_id = ?,
                is_subagent = COALESCE(?, is_subagent),
                parent_conversation_id = COALESCE(?, parent_conversation_id),
                is_archived = COALESCE(?, is_archived),
@@ -1053,15 +1318,25 @@ export class MessageBus {
         )
         .run(
           meta.title ?? null,
-          meta.live_run_state ?? null,
-          now,
+          nextRunState,
+          nextStateAt,
+          nextTurnId,
           isSub,
           meta.parent_conversation_id ?? null,
           isArch,
           isSub,
           isArch,
-          conversationId,
+          resolvedId,
         );
+
+      if (applyState && nextRunState === "RUN_STATE_IDLE") {
+        this.clearBusyBackoffForSessionTx(
+          existing.conversation_id,
+          existing.project_alias,
+          existing.client_type ?? null,
+          now,
+        );
+      }
     });
   }
 
@@ -1106,8 +1381,12 @@ export class MessageBus {
       );
     }
 
+    const senderConversationId = senderSession.conversation_id;
     const fromProject = senderSession.project_alias;
     const toProject = input.to_project.trim();
+    const resolvedToConversationId = input.to_conversation_id?.trim()
+      ? this.resolveCodexSessionId(input.to_conversation_id.trim())
+      : null;
     const topic = input.topic.trim();
     const body = input.body;
     const status: MessageStatus = input.status ?? "OPEN";
@@ -1230,9 +1509,9 @@ export class MessageBus {
           threadId,
           refId,
           fromProject,
-          input.conversation_id,
+          senderConversationId,
           toProject,
-          input.to_conversation_id ?? null,
+          resolvedToConversationId,
           input.to_role ?? null,
           topic,
           status,
@@ -1256,7 +1535,7 @@ export class MessageBus {
       }
 
       const deliveryId = `DLV-${randomUUID().slice(0, 8)}`;
-      const idempotencyKey = `${msgId}:${toProject}:${input.to_conversation_id ?? "*"}`;
+      const idempotencyKey = `${msgId}:${toProject}:${resolvedToConversationId ?? "*"}`;
 
       this.db
         .prepare(
@@ -1272,7 +1551,7 @@ export class MessageBus {
           deliveryId,
           msgId,
           toProject,
-          input.to_conversation_id ?? null,
+          resolvedToConversationId,
           input.to_role ?? null,
           requestedMode,
           effectiveMode,
@@ -1289,6 +1568,11 @@ export class MessageBus {
       // this session so brand-new concurrent messages are never swallowed, and never touching held_owner).
       const implicitlyAckedIds: string[] = [];
       if (hopCount > 0) {
+        const senderEquivIds = this.getCodexEquivalentIds(
+          senderConversationId,
+          senderSession.client_type,
+        );
+        const senderPh = senderEquivIds.map(() => "?").join(", ");
         const eligibleRows = this.db
           .prepare(
             `SELECT m.id
@@ -1296,10 +1580,10 @@ export class MessageBus {
              JOIN deliveries d ON d.message_id = m.id
              WHERE m.thread_id = ?
                AND m.seq < ?
-               AND m.from_conversation_id != ?
+               AND m.from_conversation_id NOT IN (${senderPh})
                AND d.state IN ('pending', 'dispatched')
                AND (
-                 d.target_conversation_id = ?
+                 d.target_conversation_id IN (${senderPh})
                  OR (d.target_conversation_id IS NULL AND d.to_project = ?)
                )
                AND (
@@ -1307,7 +1591,7 @@ export class MessageBus {
                  OR EXISTS (
                    SELECT 1 FROM injection_receipts ir
                    WHERE ir.message_id = m.id
-                     AND ir.conversation_id = ?
+                     AND ir.conversation_id IN (${senderPh})
                      AND ir.kind = 'message'
                  )
                )`,
@@ -1315,12 +1599,12 @@ export class MessageBus {
           .all(
             threadId,
             seq,
-            input.conversation_id,
-            input.conversation_id,
+            ...senderEquivIds,
+            ...senderEquivIds,
             fromProject,
             refSeq,
             refSeq,
-            input.conversation_id,
+            ...senderEquivIds,
           ) as Array<{ id: string }>;
 
         if (eligibleRows.length > 0) {
@@ -1329,6 +1613,7 @@ export class MessageBus {
             `UPDATE deliveries
              SET state = 'acked',
                  next_attempt_at = NULL,
+                 last_error = NULL,
                  acked_at = COALESCE(acked_at, ?),
                  acked_by_conversation_id = COALESCE(acked_by_conversation_id, ?),
                  ack_note = COALESCE(ack_note, ?),
@@ -1336,7 +1621,7 @@ export class MessageBus {
              WHERE message_id = ? AND state IN ('pending', 'dispatched')`,
           );
           for (const row of eligibleRows) {
-            const r = updStmt.run(now, input.conversation_id, implicitNote, now, row.id);
+            const r = updStmt.run(now, senderConversationId, implicitNote, now, row.id);
             if (Number(r.changes) > 0) {
               implicitlyAckedIds.push(row.id);
             }
@@ -1347,7 +1632,7 @@ export class MessageBus {
       // Touch sender session last_seen_at
       this.db
         .prepare("UPDATE sessions SET last_seen_at = ? WHERE conversation_id = ?")
-        .run(now, input.conversation_id);
+        .run(now, senderConversationId);
 
       const joined = this.db
         .prepare(`${JOINED_SELECT} WHERE m.id = ?`)
@@ -1427,22 +1712,27 @@ export class MessageBus {
     const params: Array<string | number> = [];
 
     if (query.conversation_id && !query.include_held_bodies) {
+      const callerEquivIds = this.getCodexEquivalentIds(
+        callerSession?.conversation_id ?? query.conversation_id,
+        callerSession?.client_type,
+      );
+      const callerPh = callerEquivIds.map(() => "?").join(", ");
       if (query.project?.trim()) {
         // Explicit project filter requested by caller: keep project filter plus target filter
         conditions.push("d.to_project = ?");
         params.push(project);
         conditions.push(
-          "(d.target_conversation_id IS NULL OR d.target_conversation_id = ?)",
+          `(d.target_conversation_id IS NULL OR d.target_conversation_id IN (${callerPh}))`,
         );
-        params.push(query.conversation_id);
+        params.push(...callerEquivIds);
       } else {
         // Session inbox: deliver messages explicitly addressed to this session even if
-        // its project_alias changed (e.g. worktree alias reconciliation), plus untargeted
-        // messages for its current project_alias.
+        // its project_alias changed (e.g. worktree alias reconciliation) or Codex ID prefix varied,
+        // plus untargeted messages for its current project_alias.
         conditions.push(
-          "(d.target_conversation_id = ? OR (d.target_conversation_id IS NULL AND d.to_project = ?))",
+          `(d.target_conversation_id IN (${callerPh}) OR (d.target_conversation_id IS NULL AND d.to_project = ?))`,
         );
-        params.push(query.conversation_id, project);
+        params.push(...callerEquivIds, project);
       }
       if (sessionRole) {
         conditions.push("(d.to_role IS NULL OR d.to_role = ?)");
@@ -1887,6 +2177,11 @@ export class MessageBus {
     const unauthorized_ids: string[] = [];
     const notification_message_ids: string[] = [];
 
+    const callerEquivSet = new Set(
+      this.getCodexEquivalentIds(session.conversation_id, session.client_type),
+    );
+    const ackedById = session.conversation_id;
+
     withImmediateTransaction(this.db, () => {
       for (const msgId of input.message_ids) {
         const joined = this.db
@@ -1896,10 +2191,10 @@ export class MessageBus {
           not_found_ids.push(msgId);
           continue;
         }
-        // Exact explicit target matches caller -> always authorized even after an alias rename
+        // Exact explicit target (or exact Codex bare/prefixed UUID twin) matches caller
         const isExactTarget =
           Boolean(joined.d_target_conversation_id) &&
-          joined.d_target_conversation_id === input.conversation_id;
+          callerEquivSet.has(joined.d_target_conversation_id!);
         let authorized = isExactTarget;
         if (!authorized && !joined.d_target_conversation_id) {
           // Untargeted delivery -> authorized when caller belongs to the target project
@@ -1950,10 +2245,16 @@ export class MessageBus {
         this.db
           .prepare(
             `UPDATE deliveries
-             SET state = 'acked', acked_at = ?, acked_by_conversation_id = ?, ack_note = ?, updated_at = ?
+             SET state = 'acked',
+                 next_attempt_at = NULL,
+                 last_error = NULL,
+                 acked_at = ?,
+                 acked_by_conversation_id = ?,
+                 ack_note = ?,
+                 updated_at = ?
              WHERE message_id = ?`,
           )
-          .run(now, input.conversation_id, input.note ?? null, now, msgId);
+          .run(now, ackedById, input.note ?? null, now, msgId);
         acked_ids.push(msgId);
 
         // Optional non-looping completion callback to original sender when notify_on_ack is set
@@ -2103,13 +2404,17 @@ export class MessageBus {
         ? randomBytes(6).toString("hex")
         : null;
 
+    const canonicalId = session.conversation_id;
+    const equivIds = this.getCodexEquivalentIds(canonicalId, session.client_type);
+    const equivPh = equivIds.map(() => "?").join(", ");
+
     const { deliverable, claimed, held } = withImmediateTransaction(this.db, () => {
       if (needsIdentity) {
         this.db
           .prepare(
             "UPDATE sessions SET identity_injected_at = ? WHERE conversation_id = ?",
           )
-          .run(now, conversationId);
+          .run(now, canonicalId);
       }
 
       if (!session.accept_incoming) {
@@ -2124,11 +2429,11 @@ export class MessageBus {
         ? "(d.to_role IS NULL OR d.to_role = ?)"
         : "d.to_role IS NULL";
       const deliverableParams: string[] = [
-        conversationId,
+        ...equivIds,
         session.project_alias,
         now,
-        conversationId,
-        conversationId,
+        ...equivIds,
+        ...equivIds,
       ];
       if (session.role) {
         deliverableParams.push(session.role);
@@ -2137,14 +2442,14 @@ export class MessageBus {
       const deliverableRows = this.db
         .prepare(
           `${JOINED_SELECT}
-           WHERE (d.target_conversation_id = ? OR (d.target_conversation_id IS NULL AND d.to_project = ?))
+           WHERE (d.target_conversation_id IN (${equivPh}) OR (d.target_conversation_id IS NULL AND d.to_project = ?))
              AND d.state IN ('pending', 'dispatched')
              AND (d.deliver_after IS NULL OR d.deliver_after <= ?)
-             AND m.from_conversation_id != ?
+             AND m.from_conversation_id NOT IN (${equivPh})
              AND NOT EXISTS (
                SELECT 1 FROM injection_receipts ir
                WHERE ir.message_id = m.id
-                 AND ir.conversation_id = ?
+                 AND ir.conversation_id IN (${equivPh})
                  AND ir.kind = 'message'
              )
              AND ${roleCondition}
@@ -2185,7 +2490,7 @@ export class MessageBus {
           wasUntargeted && Boolean(options?.exclusiveClaim);
 
         if (shouldClaimExclusive) {
-          const res = claimUntargetedStmt.run(conversationId, now, now, row.m_id);
+          const res = claimUntargetedStmt.run(canonicalId, now, now, row.m_id);
           if (Number(res.changes) === 0) {
             continue;
           }
@@ -2193,7 +2498,7 @@ export class MessageBus {
           markDispatchedStmt.run(now, now, row.m_id);
         }
 
-        insertReceipt.run(row.m_id, conversationId, "message", now, batchAckToken);
+        insertReceipt.run(row.m_id, canonicalId, "message", now, batchAckToken);
         claimedRollbacks.push({
           message_id: row.m_id,
           was_untargeted: shouldClaimExclusive,
@@ -2201,7 +2506,7 @@ export class MessageBus {
         });
         const mapped = mapJoinedRow(row);
         if (shouldClaimExclusive) {
-          mapped.delivery.target_conversation_id = conversationId;
+          mapped.delivery.target_conversation_id = canonicalId;
         }
         if (wasPending) {
           mapped.delivery.state = "dispatched";
@@ -2219,15 +2524,15 @@ export class MessageBus {
              AND NOT EXISTS (
                SELECT 1 FROM injection_receipts ir
                WHERE ir.message_id = m.id
-                 AND ir.conversation_id = ?
+                 AND ir.conversation_id IN (${equivPh})
                  AND ir.kind = 'held_banner'
              )
            ORDER BY m.seq ASC`,
         )
-        .all(session.project_alias, conversationId) as unknown as JoinedMessageRow[];
+        .all(session.project_alias, ...equivIds) as unknown as JoinedMessageRow[];
 
       for (const row of heldRows) {
-        insertReceipt.run(row.m_id, conversationId, "held_banner", now, null);
+        insertReceipt.run(row.m_id, canonicalId, "held_banner", now, null);
       }
 
       return {
@@ -2239,7 +2544,7 @@ export class MessageBus {
 
     if (deliverable.length > 0 || held.length > 0) {
       this.audit.log("hook_injected", {
-        conversation_id: conversationId,
+        conversation_id: canonicalId,
         project_alias: session.project_alias,
         message_ids: deliverable.map((d) => d.message.id),
         held_banner_ids: held.map((h) => h.m_id),
@@ -2609,6 +2914,10 @@ export class MessageBus {
              SELECT 1 FROM sessions s
              WHERE (
                  s.conversation_id = d.target_conversation_id
+                 OR (s.client_type = 'codex' AND (
+                   'codex-' || s.conversation_id = d.target_conversation_id
+                   OR s.conversation_id = 'codex-' || d.target_conversation_id
+                 ))
                  OR (d.target_conversation_id IS NULL AND s.project_alias = d.to_project)
                )
                AND s.accept_incoming = 1
@@ -4047,6 +4356,7 @@ export class MessageBus {
           `UPDATE deliveries
            SET state = 'acked',
                next_attempt_at = NULL,
+               last_error = NULL,
                acked_at = COALESCE(acked_at, ?),
                acked_by_conversation_id = COALESCE(acked_by_conversation_id, ?),
                ack_note = COALESCE(ack_note, 'Marked read by owner'),
@@ -4134,6 +4444,7 @@ export class MessageBus {
           `UPDATE deliveries
            SET state = 'acked',
                next_attempt_at = NULL,
+               last_error = NULL,
                acked_at = COALESCE(acked_at, ?),
                acked_by_conversation_id = COALESCE(acked_by_conversation_id, ?),
                ack_note = COALESCE(ack_note, 'Thread closed silently by owner'),

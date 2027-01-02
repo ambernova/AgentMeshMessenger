@@ -1,11 +1,15 @@
 import { basename } from "node:path";
+import { AuditLogger } from "../core/audit.js";
 import { MessageBus } from "../core/bus.js";
+import { getMessengerPaths } from "../core/paths.js";
 import { buildHookOutput, readStdinJson, writeFdSync } from "./format.js";
 
 interface CodexHookStdinPayload {
   session_id?: string;
   thread_id?: string;
   conversation_id?: string;
+  turn_id?: string;
+  timestamp?: string;
   cwd?: string;
   hook_event_name?: string;
   agent_id?: string;
@@ -33,23 +37,31 @@ function parseCliArgs(argv: string[]): { dataDir?: string; eventOverride?: strin
 }
 
 async function main(): Promise<void> {
+  const { dataDir, eventOverride } = parseCliArgs(process.argv.slice(2));
+  let hookEventName = eventOverride || "UserPromptSubmit";
+  let rawSessionIdForAudit: string | null = null;
   try {
     const payload = await readStdinJson<CodexHookStdinPayload>();
-    const { dataDir, eventOverride } = parseCliArgs(process.argv.slice(2));
     const rawSessionId =
       payload.session_id?.trim() ||
       payload.thread_id?.trim() ||
       payload.conversation_id?.trim();
+    rawSessionIdForAudit = rawSessionId ?? null;
     const cwd = payload.cwd?.trim() || process.cwd();
-    const hookEventName =
+    hookEventName =
       payload.hook_event_name?.trim() || eventOverride || "UserPromptSubmit";
+    const turnId = payload.turn_id?.trim() || null;
+    const eventAt =
+      payload.timestamp?.trim() && !Number.isNaN(Date.parse(payload.timestamp.trim()))
+        ? new Date(Date.parse(payload.timestamp.trim())).toISOString()
+        : new Date().toISOString();
 
     if (!rawSessionId) {
       process.stdout.write("{}\n");
       return;
     }
 
-    const conversationId = rawSessionId.startsWith("codex-")
+    const prefixedDefault = rawSessionId.startsWith("codex-")
       ? rawSessionId
       : `codex-${rawSessionId}`;
 
@@ -60,11 +72,16 @@ async function main(): Promise<void> {
     );
 
     const bus = new MessageBus(dataDir);
+    // Preserve existing bare-UUID or codex-prefixed session rows without creating duplicates
+    const existingResolved = bus.resolveCodexSessionId(rawSessionId, "codex");
+    const conversationId = bus.getSession(existingResolved)
+      ? existingResolved
+      : prefixedDefault;
     const defaultTitle = cwd ? `Codex (${basename(cwd)})` : "Codex";
     try {
       // SessionEnd: archive closed session so it leaves the active Sessions roster
       if (hookEventName === "SessionEnd") {
-        bus.registerOrTouchSession({
+        const reg = bus.registerOrTouchSession({
           conversation_id: conversationId,
           workspace_paths: cwd ? [cwd] : [],
           cwd,
@@ -73,13 +90,15 @@ async function main(): Promise<void> {
           is_subagent: isSubagent,
           parent_conversation_id: parentId,
           live_run_state: "NOT_FOUND",
+          live_state_at: eventAt,
+          live_turn_id: turnId,
         });
-        bus.archiveSession(conversationId, true);
+        bus.archiveSession(reg.conversation_id, true);
         process.stdout.write("{}\n");
         return;
       }
 
-      // Stop hook: mark Codex session IDLE so the Push Router can safely queue/resume it
+      // Stop hook: mark Codex session IDLE so the Push Router can immediately dispatch queued messages
       if (hookEventName === "Stop") {
         bus.registerOrTouchSession({
           conversation_id: conversationId,
@@ -90,6 +109,8 @@ async function main(): Promise<void> {
           is_subagent: isSubagent,
           parent_conversation_id: parentId,
           live_run_state: "RUN_STATE_IDLE",
+          live_state_at: eventAt,
+          live_turn_id: turnId,
           reactivate_archived: true,
         });
         process.stdout.write("{}\n");
@@ -100,7 +121,7 @@ async function main(): Promise<void> {
         hookEventName === "SessionStart"
           ? "RUN_STATE_IDLE"
           : "RUN_STATE_RUNNING";
-      bus.registerOrTouchSession({
+      const reg = bus.registerOrTouchSession({
         conversation_id: conversationId,
         workspace_paths: cwd ? [cwd] : [],
         cwd,
@@ -109,11 +130,13 @@ async function main(): Promise<void> {
         is_subagent: isSubagent,
         parent_conversation_id: parentId,
         live_run_state: liveState,
+        live_state_at: eventAt,
+        live_turn_id: turnId,
         reactivate_archived: true,
       });
 
       const result = bus.collectForHookInjection(
-        conversationId,
+        reg.conversation_id,
         cwd ? [cwd] : [],
         cwd,
         null,
@@ -154,18 +177,39 @@ async function main(): Promise<void> {
 
       try {
         writeFdSync(1, outJson);
-      } catch {
+      } catch (writeErr) {
         bus.releaseHookDeliveryClaim(
-          conversationId,
+          result.session.conversation_id,
           result.claimed_deliveries,
           result.held_messages.map((h) => h.id),
         );
+        bus.audit.log("codex_hook_error", {
+          hook_event_name: hookEventName,
+          conversation_id: result.session.conversation_id,
+          stage: "stdout_write",
+          error_code:
+            (writeErr as NodeJS.ErrnoException)?.code ?? "WRITE_FAILED",
+        });
       }
     } finally {
       bus.close();
     }
-  } catch {
-    // Lifecycle hooks must always fail open
+  } catch (err) {
+    // Log metadata-only callback failure (zero prompt or message bodies) and fail open
+    try {
+      const paths = getMessengerPaths(dataDir);
+      const audit = new AuditLogger(paths.auditLogPath);
+      audit.log("codex_hook_error", {
+        hook_event_name: hookEventName,
+        session_id: rawSessionIdForAudit,
+        stage: "hook_main",
+        error_code:
+          (err as NodeJS.ErrnoException)?.code ??
+          (err instanceof Error ? err.name : "UNKNOWN_ERROR"),
+      });
+    } catch {
+      // Never block fail-open exit
+    }
     process.stdout.write("{}\n");
   }
 }

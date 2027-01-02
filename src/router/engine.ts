@@ -485,13 +485,84 @@ export class PushRouterEngine {
           }
 
           // extMode === "wake" with verified native session UUID
-          if (
-            isExternalSessionBusy(
-              target,
-              nowMs,
-              config.router.external_busy_stale_seconds,
-            )
-          ) {
+          const targetCwd = target.cwd || target.workspace_paths[0] || "";
+          let targetIsBusy = isExternalSessionBusy(
+            target,
+            nowMs,
+            config.router.external_busy_stale_seconds,
+          );
+
+          // Live turn-status reconciliation (e.g. Codex thread_history_1.sqlite):
+          // Catch genuinely active turns AND clear stale RUN_STATE_RUNNING immediately on confirmed idle.
+          if (this.externalDispatcher.probeSessionStatus) {
+            try {
+              const probe = await this.externalDispatcher.probeSessionStatus({
+                clientType: target.client_type,
+                nativeSessionId: nativeId,
+                conversationId: target.conversation_id,
+                cwd: targetCwd,
+              });
+              if (probe?.state === "running") {
+                const probeEventAt = probe.started_at ?? new Date(nowMs).toISOString();
+                bus.updateSessionRuntimeMetadata(target.conversation_id, {
+                  live_run_state: "RUN_STATE_RUNNING",
+                  live_state_at: probeEventAt,
+                  live_turn_id: probe.turn_id ?? null,
+                });
+                targetIsBusy = true;
+              } else if (probe?.state === "idle" && targetIsBusy) {
+                const stateStamp =
+                  target.live_state_updated_at ?? target.last_seen_at;
+                const stateUpdatedMs = Date.parse(stateStamp);
+                const completedMs = probe.completed_at
+                  ? Date.parse(probe.completed_at)
+                  : NaN;
+                const WAKE_BOOT_GRACE_MS = 15_000;
+                const completedAfterMark =
+                  !Number.isNaN(completedMs) &&
+                  (Number.isNaN(stateUpdatedMs) ||
+                    completedMs >= stateUpdatedMs - 1000);
+                const pastWakeGrace =
+                  !Number.isNaN(stateUpdatedMs) &&
+                  nowMs - stateUpdatedMs >= WAKE_BOOT_GRACE_MS;
+
+                if (completedAfterMark || pastWakeGrace) {
+                  const reconciledAt =
+                    !Number.isNaN(completedMs) &&
+                    (Number.isNaN(stateUpdatedMs) ||
+                      completedMs >= stateUpdatedMs)
+                      ? probe.completed_at!
+                      : new Date(nowMs).toISOString();
+                  bus.updateSessionRuntimeMetadata(target.conversation_id, {
+                    live_run_state: "RUN_STATE_IDLE",
+                    live_state_at: reconciledAt,
+                    live_turn_id: probe.turn_id ?? null,
+                  });
+                  bus.audit.log("external_state_reconciled_idle", {
+                    message_id: msg.id,
+                    to_project: del.to_project,
+                    client_type: target.client_type,
+                    target_conversation_id: target.conversation_id,
+                    native_session_id: nativeId,
+                    turn_id: probe.turn_id ?? null,
+                    source: probe.source,
+                  });
+                  targetIsBusy = false;
+                }
+              }
+            } catch (probeErr) {
+              bus.audit.log("external_status_probe_error", {
+                message_id: msg.id,
+                client_type: target.client_type,
+                target_conversation_id: target.conversation_id,
+                error_code:
+                  (probeErr as NodeJS.ErrnoException)?.code ??
+                  (probeErr instanceof Error ? probeErr.name : "PROBE_ERROR"),
+              });
+            }
+          }
+
+          if (targetIsBusy) {
             const delay = this.getBackoffSeconds(del.attempts, config);
             bus.scheduleDeliveryRetry(
               msg.id,
@@ -511,13 +582,23 @@ export class PushRouterEngine {
             continue;
           }
 
+          // Re-verify delivery wasn't acknowledged concurrently during status probing
+          const latestStatus = bus.getDeliveryStatus(msg.id);
+          if (
+            !latestStatus ||
+            latestStatus.delivery_state !== "pending" ||
+            latestStatus.cancelled_at
+          ) {
+            continue;
+          }
+
           const envelope = formatPushEnvelope(
             item,
             target.conversation_id,
             config,
             target,
           );
-          const targetCwd = target.cwd || target.workspace_paths[0] || "";
+          const wakeStartedAt = new Date().toISOString();
           try {
             const wakeRes = await this.externalDispatcher.wakeSession({
               clientType: target.client_type,
@@ -536,6 +617,8 @@ export class PushRouterEngine {
             );
             bus.updateSessionRuntimeMetadata(target.conversation_id, {
               live_run_state: "RUN_STATE_RUNNING",
+              live_state_at: wakeStartedAt,
+              live_turn_id: null,
             });
             if (marked) {
               bus.audit.log("external_push_dispatched", {
