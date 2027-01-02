@@ -197,6 +197,10 @@ if (existsSync(codexSrcDir)) {
     "hook-codex.mjs",
     "cli.mjs",
   ]);
+  const codexLauncher = join(codexDistDir, "bin", "launch-codex-mcp");
+  if (existsSync(codexLauncher)) {
+    chmodSync(codexLauncher, 0o755);
+  }
 }
 
 // 4. Local marketplace catalogs for `claude plugin marketplace add` & `codex plugin marketplace add`

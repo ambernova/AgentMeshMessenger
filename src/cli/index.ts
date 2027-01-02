@@ -5,6 +5,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -220,6 +221,28 @@ function syncClaudeInstalledCache(pluginSrc: string): string[] {
   return synced;
 }
 
+function syncCodexInstalledCache(pluginSrc: string): string[] {
+  const synced: string[] = [];
+  const cacheRoot = join(homedir(), ".codex", "plugins", "cache");
+  if (!existsSync(cacheRoot)) return synced;
+  try {
+    for (const mktName of readdirSync(cacheRoot)) {
+      const pluginDir = join(cacheRoot, mktName, "agent-mesh-messenger");
+      if (!existsSync(pluginDir)) continue;
+      for (const verName of readdirSync(pluginDir)) {
+        const verDir = join(pluginDir, verName);
+        if (existsSync(verDir)) {
+          cpSync(pluginSrc, verDir, { recursive: true, force: true });
+          synced.push(verDir);
+        }
+      }
+    }
+  } catch {
+    // Best-effort cache sync; never fail install if Codex cache is absent/custom
+  }
+  return synced;
+}
+
 function installSinglePlugin(
   client: InstallClientTarget,
   scriptDir: string,
@@ -288,7 +311,11 @@ function installSinglePlugin(
   }
 
   const cacheSynced =
-    client === "claude" && !targetFlag ? syncClaudeInstalledCache(pluginSrc) : [];
+    !targetFlag && client === "claude"
+      ? syncClaudeInstalledCache(pluginSrc)
+      : !targetFlag && client === "codex"
+        ? syncCodexInstalledCache(pluginSrc)
+        : [];
 
   return {
     client,

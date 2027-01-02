@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "agent-mesh": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "p=\"$(ls -td \"$HOME\"/.codex/plugins/cache/*/agent-mesh-messenger/*/bin/launch-codex-mcp \"$HOME/.codex/plugins/agent-mesh-messenger/bin/launch-codex-mcp\" 2>/dev/null | head -n 1)\"; if [ -x \"$p\" ]; then exec \"$p\" --client codex; fi; echo 'AgentMeshMessenger Codex launcher not found' >&2; exit 127"
+      ],
+      "env_vars": [
+        "CODEX_MCP_NODE_PATH",
+        "CODEX_HOME",
+        "HOME",
+        "USERPROFILE",
+        "PATH"
+      ],
+      "startup_timeout_sec": 15
+    }
+  }
+}

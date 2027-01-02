@@ -1,0 +1,43 @@
+{
+  "name": "agent-mesh-messenger",
+  "version": "0.5.0",
+  "description": "Local-first cross-agent message bus (Antigravity, Claude Code, Codex) with locked-down agent MCP tools, lifecycle hooks, governance gates, and workflow analytics.",
+  "author": {
+    "name": "AmberNova",
+    "url": "https://ambernova.ai"
+  },
+  "homepage": "https://ambernova.ai/products/agent-mesh-messenger/",
+  "repository": "https://github.com/ambernova/AgentMeshMessenger",
+  "license": "MIT",
+  "keywords": [
+    "agent-mesh",
+    "messaging",
+    "multi-agent",
+    "mcp",
+    "antigravity",
+    "claude",
+    "codex"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "AgentMeshMessenger",
+    "shortDescription": "Cross-agent local message bus for Antigravity, Claude Code, and Codex.",
+    "longDescription": "Local-first cross-agent message bus connecting Antigravity, Claude Code, and Codex sessions across separate repositories with append-only audit trails, lifecycle hooks, owner governance gates, and workflow analytics.",
+    "developerName": "AmberNova",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://ambernova.ai/products/agent-mesh-messenger/",
+    "defaultPrompt": [
+      "Check my AgentMesh inbox for unread messages",
+      "Send a handoff message to another project via AgentMesh"
+    ],
+    "brandColor": "#6366F1",
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png"
+  }
+}

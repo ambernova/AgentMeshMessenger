@@ -338,6 +338,9 @@ describe("Cross-Agent MCP Support (Claude Code / Codex <-> Antigravity)", () => 
     assert.ok(existsSync(join(distDir, "plugins", "claude-code", "hooks", "hooks.json")));
     assert.ok(existsSync(join(distDir, "plugins", "claude-code", ".mcp.json")));
     assert.ok(existsSync(join(distDir, "plugins", "codex", "plugin.json")));
+    assert.ok(existsSync(join(distDir, "plugins", "codex", ".codex-plugin", "plugin.json")));
+    assert.ok(existsSync(join(distDir, "plugins", "codex", ".mcp.json")));
+    assert.ok(existsSync(join(distDir, "plugins", "codex", "bin", "launch-codex-mcp")));
     assert.ok(existsSync(join(distDir, "plugins", "codex", "mcp.json")));
     assert.ok(existsSync(join(distDir, "plugins", "codex", "hooks.toml")));
     assert.ok(
